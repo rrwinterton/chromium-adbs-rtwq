@@ -7,14 +7,19 @@ import ctypes.wintypes as wintypes
 import os
 import statistics
 import struct
+import subprocess
 import sys
 import threading
 import time
 
 # NtQuerySystemInformation(SystemProcessInformation = 5)
 _SYSTEM_PROCESS_INFORMATION = 5
+_PROCESS_COMMAND_LINE_INFORMATION = 60
 _STATUS_SUCCESS = 0x00000000
 _STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+_STATUS_BUFFER_TOO_SMALL = 0xC0000023
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_PROCESS_TERMINATE = 0x0001
 
 # Verified x64 Windows 10/11 offsets for SYSTEM_PROCESS_INFORMATION (256 bytes)
 # and SYSTEM_THREAD_INFORMATION (80 bytes).
@@ -57,7 +62,116 @@ def _setup_ntdll():
         ctypes.POINTER(ctypes.c_ulong),
     ]
     ntdll.NtQuerySystemInformation.restype = ctypes.c_uint32
+    ntdll.NtQueryInformationProcess.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+    ]
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_uint32
     return ntdll
+
+
+def _setup_kernel32():
+    if sys.platform != "win32":
+        return None
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.TerminateProcess.argtypes = [ctypes.c_void_p, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    return k32
+
+
+def get_process_cmdline(pid):
+    """Return full command line of pid via NtQueryInformationProcess(60), or '' on failure."""
+    if sys.platform != "win32":
+        return ""
+    ntdll = _setup_ntdll()
+    k32 = _setup_kernel32()
+    if ntdll is None or k32 is None:
+        return ""
+    handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        buf_size = 8192
+        needed = ctypes.c_ulong(0)
+        for _ in range(6):
+            buf = ctypes.create_string_buffer(buf_size)
+            status = ntdll.NtQueryInformationProcess(
+                handle,
+                _PROCESS_COMMAND_LINE_INFORMATION,
+                buf,
+                buf_size,
+                ctypes.byref(needed),
+            )
+            if status == _STATUS_SUCCESS:
+                # x64 UNICODE_STRING: Length(H), MaximumLength(H), 4-byte pad, Buffer(Q)
+                byte_len, _max_len, ptr = struct.unpack_from("<HH4xQ", buf.raw, 0)
+                if byte_len == 0 or not ptr:
+                    return ""
+                return ctypes.wstring_at(ptr, byte_len // 2)
+            if status in (_STATUS_INFO_LENGTH_MISMATCH, _STATUS_BUFFER_TOO_SMALL):
+                buf_size = max(buf_size * 2, needed.value + 512)
+                continue
+            return ""
+        return ""
+    except Exception:
+        return ""
+    finally:
+        k32.CloseHandle(handle)
+
+
+def find_pids_by_cmdline(substring, min_create_time=None, procs=None):
+    """Return PIDs whose command line contains substring (browser processes first)."""
+    if sys.platform != "win32" or not substring:
+        return []
+    if procs is None:
+        procs = snapshot_system_processes()
+    needle = str(substring).lower()
+    matches = []
+    for pid, p in procs.items():
+        if pid <= 4:
+            continue
+        if min_create_time is not None and p["create_time"] < min_create_time:
+            continue
+        cmd = get_process_cmdline(pid)
+        if cmd and needle in cmd.lower():
+            is_child = 1 if "--type=" in cmd.lower() else 0
+            matches.append((is_child, p["create_time"], pid))
+    matches.sort()
+    return [m[2] for m in matches]
+
+
+def terminate_pid_tree(pid):
+    """Best-effort termination of a process and its descendants on Windows."""
+    if sys.platform != "win32":
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(int(pid))],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+    try:
+        k32 = _setup_kernel32()
+        if k32 is not None:
+            handle = k32.OpenProcess(_PROCESS_TERMINATE, False, int(pid))
+            if handle:
+                try:
+                    k32.TerminateProcess(handle, 1)
+                finally:
+                    k32.CloseHandle(handle)
+    except Exception:
+        pass
 
 
 def snapshot_system_processes():
@@ -143,14 +257,17 @@ def snapshot_system_processes():
 class ProcessTreeMonitor:
     """Monitors a root PID and all descendant processes via NtQuerySystemInformation."""
 
-    def __init__(self, root_pid, sample_interval_sec=0.25):
+    def __init__(self, root_pid, sample_interval_sec=0.25, cmdline_match=None):
         self.root_pid = int(root_pid)
         self.sample_interval_sec = float(sample_interval_sec)
+        self._cmdline_match = cmdline_match
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread = None
 
         self._root_create_time = None
+        self._fallback_min_create_time = int((time.time() - 5.0 + 11644473600.0) * 10_000_000)
+        self._adopted_pids = set()
         # Maps active tracked pid -> (pid, create_time)
         self._active_pid_keys = {}
         # Maps (pid, create_time) -> max observed counters
@@ -166,6 +283,10 @@ class ProcessTreeMonitor:
         self._high_priority_thread_samples = 0
         self._peak_tree_ws_bytes = 0
         self._peak_tree_private_ws_bytes = 0
+
+    def adopted_pids(self):
+        with self._lock:
+            return sorted(self._adopted_pids)
 
     def start(self):
         self.sample_now()
@@ -208,6 +329,22 @@ class ProcessTreeMonitor:
             rp = procs[self.root_pid]
             if self._root_create_time is None or rp["create_time"] == self._root_create_time:
                 still_alive[self.root_pid] = (self.root_pid, rp["create_time"])
+
+        # Handle Chrome de-elevation or stub-to-browser handoff where the launched
+        # root_pid exits quickly and explorer.exe spawns the real browser tree.
+        if not still_alive and self._cmdline_match:
+            min_ct = (
+                self._root_create_time - 50_000_000
+                if self._root_create_time is not None
+                else self._fallback_min_create_time
+            )
+            for apid in find_pids_by_cmdline(
+                self._cmdline_match, min_create_time=min_ct, procs=procs
+            ):
+                ap = procs.get(apid)
+                if ap is not None:
+                    still_alive[apid] = (apid, ap["create_time"])
+                    self._adopted_pids.add(apid)
 
         # Iteratively collect descendants of any tracked process (both currently
         # alive and previously tracked parent PIDs whose create_time >= root - 1s).

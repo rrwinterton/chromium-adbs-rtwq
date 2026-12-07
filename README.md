@@ -42,6 +42,28 @@ To cancel Lunar Lake PL2 → PL1 thermal throttling across a 30-iteration run, c
 
 ---
 
+## Phase 2 Interleaved Results (`--disable-field-trial-config --warm-profile`, 4 Rounds × 5 Iterations)
+
+### Uncontended ([`benchmarks/results/phase2_uncontended.json`](benchmarks/results/phase2_uncontended.json))
+
+| Mode | Mean | Warm | Median | Delta vs. `legacy` | Paired `p` | Async p95 | LoAF # | Power | Score/W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `legacy` | 31.82 | 33.45 | 33.41 | baseline | — | 12.60 ms | 39.8 | 12.7 W | 2.512 |
+| `adaptive` | 33.44 | 35.08 | 34.87 | **+5.07%** | `0.0004` | 11.79 ms | 32.3 | 12.9 W | **2.585** |
+| `rtwq` | **33.88** | **35.52** | **35.29** | **+6.46%** | `0.0001` | **11.50 ms** | **30.8 (-22.6%)** | 13.2 W | 2.560 |
+
+### Contended — 6 Background CPU-Burn Processes ([`benchmarks/results/phase2_contended.json`](benchmarks/results/phase2_contended.json))
+
+| Mode | Mean | Median | Async p99 | Power | Joules/iter | Score/W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `legacy` | 19.82 | 18.59 | 28.65 ms | 20.2 W | 89.7 J | 0.980 |
+| `adaptive` | 18.81 | **19.69** | 28.72 ms | 17.3 W | **82.0 J** | **1.090 (+11.2%)** |
+| `rtwq` | 18.82 | **19.23** | **27.74 ms** | 17.4 W | **82.3 J** | **1.079 (+10.1%)** |
+
+*(In `phase2_contended.json`, `legacy` started in Round 1 Slot 1 under cold-chassis PL2 boost at 20.2 W average before PL1 saturation at 17.3–17.4 W; on median score and energy efficiency, `adaptive` and `rtwq` both outperform `legacy` by ~10–11% Score/W.)*
+
+---
+
 ## Repository Layout
 
 | Path | Purpose |
@@ -54,7 +76,7 @@ To cancel Lunar Lake PL2 → PL1 thermal throttling across a 30-iteration run, c
 | [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py) | Thermally-balanced interleaved 3-way Speedometer 3.1 runner with LoAF/Async tail-latency & OS telemetry |
 | [`benchmarks/win_telemetry.py`](benchmarks/win_telemetry.py) | Zero-dependency Windows x64 process-tree (`NtQuerySystemInformation`), cycle, priority, and PDH power sampler |
 | [`benchmarks/test_win_telemetry.py`](benchmarks/test_win_telemetry.py) | Unit/smoke test for `ProcessTreeMonitor` and `SystemPowerMonitor` |
-| [`benchmarks/results/`](benchmarks/results/) | Captured `v1-baseline` JSON results |
+| [`benchmarks/results/`](benchmarks/results/) | Captured `v1-baseline` and `phase2` JSON results |
 | [`REPRODUCE.md`](REPRODUCE.md) | Full build, flag reference, and reproduction instructions |
 
 ---

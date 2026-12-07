@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import unittest
+import uuid
 from pathlib import Path
 
 BENCH_DIR = Path(__file__).resolve().parent
@@ -69,6 +70,63 @@ class WinTelemetryTest(unittest.TestCase):
             power["power_source"],
             ("emi_rapl_pkg", "emi_pdh", "power_meter_pdh", "unavailable"),
         )
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only telemetry")
+    def test_reparented_cmdline_adoption(self):
+        marker = f"--sp3-test-marker={uuid.uuid4()}"
+        worker_code = (
+            "import sys, time\n"
+            "x = 1.0001\n"
+            "for _ in range(8000000):\n"
+            "    x = (x * 1.000001 + 0.1) % 10000.0\n"
+            "time.sleep(0.25)\n"
+        )
+        launcher_code = (
+            "import subprocess, sys\n"
+            f"worker_code = {worker_code!r}\n"
+            f"marker = {marker!r}\n"
+            "flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP\n"
+            "p = subprocess.Popen([sys.executable, '-c', worker_code, marker], creationflags=flags)\n"
+            "print(p.pid, flush=True)\n"
+        )
+        launcher = subprocess.Popen(
+            [sys.executable, "-c", launcher_code],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        out, _ = launcher.communicate(timeout=15)
+        self.assertEqual(launcher.returncode, 0)
+        worker_pid = int(out.strip())
+
+        # Start monitor after launcher has exited so root_pid is absent and
+        # ProcessTreeMonitor must adopt the surviving worker via cmdline_match.
+        proc_mon = win_telemetry.ProcessTreeMonitor(
+            launcher.pid,
+            sample_interval_sec=0.1,
+            cmdline_match=marker,
+        )
+        proc_mon.start()
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if not win_telemetry.find_pids_by_cmdline(marker):
+                    break
+                time.sleep(0.1)
+        finally:
+            proc_mon.stop()
+            for pid in win_telemetry.find_pids_by_cmdline(marker):
+                win_telemetry.terminate_pid_tree(pid)
+
+        adopted = proc_mon.adopted_pids()
+        summary = proc_mon.summary()
+        print("Adopted PIDs:", adopted, "expected:", worker_pid)
+        print("Adopted summary:", summary)
+
+        self.assertGreaterEqual(len(adopted), 1)
+        self.assertIn(worker_pid, adopted)
+        self.assertGreater(summary["total_cycles"], 0)
+        self.assertGreater(summary["total_context_switches"], 0)
+        self.assertGreater(summary["total_cpu_ms"], 0.0)
 
 
 if __name__ == "__main__":

@@ -554,7 +554,11 @@ def run_single_benchmark(
     proc_mon = None
     power_mon = None
     if collect_telemetry and win_telemetry is not None and sys.platform == "win32":
-        proc_mon = win_telemetry.ProcessTreeMonitor(proc.pid, sample_interval_sec=0.25)
+        proc_mon = win_telemetry.ProcessTreeMonitor(
+            proc.pid,
+            sample_interval_sec=0.25,
+            cmdline_match=active_profile_dir,
+        )
         power_mon = win_telemetry.SystemPowerMonitor(sample_interval_sec=0.5)
         proc_mon.start()
         power_mon.start()
@@ -610,6 +614,15 @@ def run_single_benchmark(
             proc.wait(timeout=3)
         except Exception:
             pass
+        if win_telemetry is not None and sys.platform == "win32":
+            remaining_pids = []
+            if proc_mon is not None:
+                remaining_pids.extend(proc_mon.adopted_pids())
+            for found_pid in win_telemetry.find_pids_by_cmdline(active_profile_dir):
+                if found_pid not in remaining_pids:
+                    remaining_pids.append(found_pid)
+            for pid in remaining_pids:
+                win_telemetry.terminate_pid_tree(pid)
         try:
             stderr_file.close()
         except Exception:
