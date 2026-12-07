@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 try:
@@ -175,72 +176,182 @@ class NoisePool:
         self.procs.clear()
 
 
-class SpeedometerHTTPHandler(http.server.SimpleHTTPRequestHandler):
-    extensions_map = {
-        **http.server.SimpleHTTPRequestHandler.extensions_map,
-        ".mjs": "text/javascript; charset=utf-8",
-        ".js": "text/javascript; charset=utf-8",
-        ".wasm": "application/wasm",
-    }
+_MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".map": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+}
 
-    def __init__(self, *args, directory=None, state=None, **kwargs):
-        self.state = state
-        super().__init__(*args, directory=directory, **kwargs)
+
+class SpeedometerHTTPHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, format, *args):
-        if len(args) >= 2 and str(args[1]) not in ("200", "304"):
+        if len(args) >= 2 and str(args[1]) not in ("200", "304", "404"):
             print(f"    [HTTP] {format % args}", flush=True)
 
-    def do_GET(self):
-        self.state["connected_event"].set()
-        clean_path = self.path.split("?", 1)[0].split("#", 1)[0]
+    def _safe_write(self, data):
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+            pass
+
+    def _send_bytes(self, status, content_type, body, cache_control=None, send_body=True):
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            if cache_control:
+                self.send_header("Cache-Control", cache_control)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if send_body and body:
+                self._safe_write(body)
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+            pass
+
+    def _serve_static(self, send_body=True):
+        state = getattr(self.server, "active_state", None)
+        if state is not None:
+            state["connected_event"].set()
+
+        clean_path = urllib.parse.unquote(self.path.split("?", 1)[0].split("#", 1)[0])
         if clean_path == "/resources/main.mjs":
             print("    [Server] Chrome requested /resources/main.mjs (benchmark initializing...)", flush=True)
-            file_path = Path(self.directory) / "resources" / "main.mjs"
-            content = file_path.read_text(encoding="utf-8") + "\n" + REPORTER_HOOK_JS
-            encoded = content.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/javascript; charset=utf-8")
-            self.send_header("Content-Length", str(len(encoded)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(encoded)
+            entry = self.server.get_cached_main_mjs(REPORTER_HOOK_JS)
+            if entry is None:
+                self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found", send_body=send_body)
+                return
+            mime, body = entry
+            self._send_bytes(
+                200,
+                mime,
+                body,
+                cache_control="no-store",
+                send_body=send_body,
+            )
             return
-        return super().do_GET()
+
+        entry = self.server.get_cached_file(clean_path)
+        if entry is None:
+            self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found", send_body=send_body)
+            return
+        mime, body = entry
+        self._send_bytes(200, mime, body, send_body=send_body)
+
+    def do_GET(self):
+        self._serve_static(send_body=True)
+
+    def do_HEAD(self):
+        self._serve_static(send_body=False)
 
     def do_POST(self):
+        state = getattr(self.server, "active_state", None)
         length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+            return
         try:
             payload = json.loads(raw.decode("utf-8"))
         except Exception:
             payload = {}
 
-        if self.path == "/__progress__":
-            it = payload.get("completedIterations", 0)
-            score = payload.get("latestScore")
-            if it > self.state["last_logged_iteration"]:
-                self.state["last_logged_iteration"] = it
-                print(
-                    f"    [Progress] Completed iteration {it}: score = {score:.2f}"
-                    if score is not None
-                    else f"    [Progress] Completed iteration {it}",
-                    flush=True,
-                )
-        elif self.path == "/__results__":
-            if payload.get("error"):
-                print(f"    [Error] Benchmark reported error: {payload['error']}", flush=True)
-            self.state["results"] = payload
-            self.state["done_event"].set()
+        if state is not None:
+            if self.path == "/__progress__":
+                it = payload.get("completedIterations", 0)
+                score = payload.get("latestScore")
+                if it > state["last_logged_iteration"]:
+                    state["last_logged_iteration"] = it
+                    print(
+                        f"    [Progress] Completed iteration {it}: score = {score:.2f}"
+                        if score is not None
+                        else f"    [Progress] Completed iteration {it}",
+                        flush=True,
+                    )
+            elif self.path == "/__results__":
+                if payload.get("error"):
+                    print(f"    [Error] Benchmark reported error: {payload['error']}", flush=True)
+                state["results"] = payload
+                state["done_event"].set()
 
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(b'{"ok":true}')
+        self._send_bytes(200, "application/json", b'{"ok":true}')
 
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    request_queue_size = 256
+    allow_reuse_address = True
+
+    def __init__(self, server_address, speedometer_dir, active_state=None):
+        self.speedometer_dir = Path(speedometer_dir).resolve()
+        self.active_state = active_state
+        self.file_cache = {}
+        self.cache_lock = threading.Lock()
+        super().__init__(server_address, SpeedometerHTTPHandler)
+
+    def _resolve_target(self, url_path):
+        rel = url_path.lstrip("/")
+        if not rel:
+            rel = "index.html"
+        target = (self.speedometer_dir / rel).resolve()
+        try:
+            target.relative_to(self.speedometer_dir)
+        except ValueError:
+            return None
+        if target.is_dir():
+            target = target / "index.html"
+        if not target.is_file():
+            return None
+        return target
+
+    def get_cached_file(self, url_path):
+        target = self._resolve_target(url_path)
+        if target is None:
+            return None
+        key = str(target)
+        with self.cache_lock:
+            cached = self.file_cache.get(key)
+        if cached is not None:
+            return cached
+        data = target.read_bytes()
+        mime = _MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        entry = (mime, data)
+        with self.cache_lock:
+            self.file_cache[key] = entry
+        return entry
+
+    def get_cached_main_mjs(self, hook_js):
+        key = "__hooked_main_mjs__"
+        with self.cache_lock:
+            cached = self.file_cache.get(key)
+        if cached is not None:
+            return cached
+        target = (self.speedometer_dir / "resources" / "main.mjs").resolve()
+        if not target.is_file():
+            return None
+        content = target.read_text(encoding="utf-8") + "\n" + hook_js
+        entry = ("text/javascript; charset=utf-8", content.encode("utf-8"))
+        with self.cache_lock:
+            self.file_cache[key] = entry
+        return entry
 
 
 def percentile(values, pct):
@@ -383,6 +494,7 @@ def run_single_benchmark(
     profile_dir=None,
     collect_telemetry=True,
     trace_file=None,
+    server=None,
 ):
     state = {
         "results": None,
@@ -390,13 +502,14 @@ def run_single_benchmark(
         "done_event": threading.Event(),
         "last_logged_iteration": 0,
     }
-    handler = functools.partial(
-        SpeedometerHTTPHandler, directory=str(speedometer_dir), state=state
-    )
-    server = ThreadedHTTPServer(("127.0.0.1", 0), handler)
+    own_server = server is None
+    if own_server:
+        server = ThreadedHTTPServer(("127.0.0.1", 0), speedometer_dir, active_state=state)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+    else:
+        server.active_state = state
     port = server.server_address[1]
-    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    server_thread.start()
 
     own_profile = profile_dir is None
     active_profile_dir = (
@@ -501,8 +614,11 @@ def run_single_benchmark(
             stderr_file.close()
         except Exception:
             pass
-        server.shutdown()
-        server.server_close()
+        if own_server:
+            server.shutdown()
+            server.server_close()
+        else:
+            server.active_state = None
         time.sleep(0.5)
         if own_profile:
             shutil.rmtree(active_profile_dir, ignore_errors=True)
@@ -947,6 +1063,9 @@ def main():
 
     round_runs_by_mode = {m: [] for m in modes}
     run_history = []
+    server = ThreadedHTTPServer(("127.0.0.1", 0), speedometer_dir)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
 
     try:
         # Optional 1-iteration warm-up per mode (excluded from scored rounds).
@@ -966,6 +1085,7 @@ def main():
                     profile_dir=persistent_profiles[mode],
                     collect_telemetry=False,
                     trace_file=None,
+                    server=server,
                 )
             if args.cooldown_sec > 0:
                 print(f"    [Cooldown] Waiting {args.cooldown_sec:.1f}s before Round 1...")
@@ -995,6 +1115,7 @@ def main():
                             profile_dir=persistent_profiles.get(mode),
                             collect_telemetry=collect_telemetry,
                             trace_file=tfile,
+                            server=server,
                         )
                         summary = summarize_results(raw, wall, telem)
                         summary["round"] = r_idx + 1
@@ -1030,6 +1151,7 @@ def main():
                             profile_dir=persistent_profiles.get(mode),
                             collect_telemetry=collect_telemetry,
                             trace_file=tfile,
+                            server=server,
                         )
                         summary = summarize_results(raw, wall, telem)
                         summary["round"] = r_idx + 1
@@ -1042,6 +1164,8 @@ def main():
                             f"LoAF #: {summary['loaf']['count']})"
                         )
     finally:
+        server.shutdown()
+        server.server_close()
         for pdir in persistent_profiles.values():
             shutil.rmtree(pdir, ignore_errors=True)
 
