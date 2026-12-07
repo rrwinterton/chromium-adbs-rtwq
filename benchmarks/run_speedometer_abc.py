@@ -53,6 +53,10 @@ MODE_PRESETS = {
         "--blink-adaptive-dynamic-budget",
     ],
     "rtwq": ["--blink-scheduler-mode=rtwq"],
+    "rtwq_games": ["--blink-scheduler-mode=rtwq", "--blink-rtwq-mmcss-class=Games"],
+    "rtwq_nommcss": ["--blink-scheduler-mode=rtwq", "--blink-rtwq-mmcss-class=none"],
+    "rtwq_nohints": ["--blink-scheduler-mode=rtwq", "--blink-rtwq-disable-deadline-hints"],
+    "rtwq_nopin": ["--blink-scheduler-mode=rtwq", "--blink-rtwq-disable-pcore-pin"],
     "rtwq_nosandbox": ["--blink-scheduler-mode=rtwq", "--no-sandbox"],
 }
 
@@ -987,6 +991,12 @@ def main():
         default=0,
         help="Background CPU-burn processes to simulate contention.",
     )
+    parser.add_argument(
+        "--noise-preheat-sec",
+        type=float,
+        default=0.0,
+        help="Optional pre-heat delay after starting NoisePool so PL2 burns down before Round 1.",
+    )
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--no-sandbox", action="store_true", help="Pass --no-sandbox to all modes.")
     parser.add_argument(
@@ -1105,6 +1115,12 @@ def main():
                 time.sleep(args.cooldown_sec)
 
         with NoisePool(args.bg_noise_threads):
+            if args.bg_noise_threads > 0 and args.noise_preheat_sec > 0:
+                print(
+                    f"\n    [Preheat] Running {args.noise_preheat_sec:.1f}s thermal pre-heat "
+                    "to burn down initial PL2 turbo before Round 1..."
+                )
+                time.sleep(args.noise_preheat_sec)
             if schedule_mode == "interleaved":
                 for r_idx in range(args.rounds):
                     order = round_mode_order(modes, r_idx)

@@ -71,7 +71,7 @@ index b4c1fdd8df..f1923dd50f 100644
    // work for all message pump types, and is only an upper bound of busy looping
    // time. This may be used to avoid sleeping when a short wait is
 diff --git a/base/message_loop/message_pump_default.cc b/base/message_loop/message_pump_default.cc
-index 91de6d431e..815d36d60a 100644
+index 91de6d431e..a4a6fe2f70 100644
 --- a/base/message_loop/message_pump_default.cc
 +++ b/base/message_loop/message_pump_default.cc
 @@ -4,6 +4,7 @@
@@ -94,7 +94,7 @@ index 91de6d431e..815d36d60a 100644
  
  #if BUILDFLAG(IS_APPLE)
  #include <mach/thread_policy.h>
-@@ -82,23 +88,46 @@ void MessagePumpDefault::Run(Delegate* delegate) {
+@@ -82,23 +88,44 @@ void MessagePumpDefault::Run(Delegate* delegate) {
      bool may_busy_loop = max_busy_loop_time_.is_positive();
      if (may_busy_loop) {
        before = base::TimeTicks::Now();
@@ -116,10 +116,8 @@ index 91de6d431e..815d36d60a 100644
 +        const TimeTicks arm_now =
 +            !info.recent_now.is_null() ? info.recent_now : TimeTicks::Now();
 +        if (info.delayed_run_time > arm_now &&
-+            rtwq_bridge_->ArmDelayedWakeup(info.delayed_run_time, arm_now,
-+                                           &event_)) {
-+          event_.Wait();
-+          rtwq_bridge_->CancelDelayedWakeup();
++            rtwq_bridge_->WaitForEventOrDelayedWakeup(
++                &event_, info.delayed_run_time, arm_now)) {
 +          return true;
 +        }
 +      }
@@ -144,7 +142,7 @@ index 91de6d431e..815d36d60a 100644
        MessagePumpWakeupCounter::GetForCurrentThread().RecordWakeup();
      }
  
-@@ -129,10 +158,20 @@ void MessagePumpDefault::Quit() {
+@@ -129,10 +156,20 @@ void MessagePumpDefault::Quit() {
    keep_running_ = false;
  }
  
@@ -166,7 +164,7 @@ index 91de6d431e..815d36d60a 100644
  }
  
  void MessagePumpDefault::ScheduleDelayedWork(
-@@ -146,10 +185,14 @@ void MessagePumpDefault::ScheduleDelayedWork(
+@@ -146,10 +183,14 @@ void MessagePumpDefault::ScheduleDelayedWork(
  
  void MessagePumpDefault::RecordWaitTime(base::TimeDelta wait_time) {
    last_wait_time_ = wait_time;
@@ -183,7 +181,7 @@ index 91de6d431e..815d36d60a 100644
  }
  
  bool MessagePumpDefault::ShouldBusyLoop() const {
-@@ -192,10 +235,21 @@ bool MessagePumpDefault::BusyWaitOnEvent(base::TimeTicks before,
+@@ -192,10 +233,21 @@ bool MessagePumpDefault::BusyWaitOnEvent(base::TimeTicks before,
                  "last_wait_time_ms", last_wait_time_.InMillisecondsF(),
                  "wait_time_exponential_moving_average_ms",
                  wait_time_exponential_moving_average_.InMillisecondsF());
@@ -600,16 +598,17 @@ index 0000000000..9b6a939858
 +#endif  // BASE_TASK_SEQUENCE_MANAGER_DEADLINE_POLICY_H_
 diff --git a/base/task/sequence_manager/deadline_scheduler_unittest.cc b/base/task/sequence_manager/deadline_scheduler_unittest.cc
 new file mode 100644
-index 0000000000..ec601d755d
+index 0000000000..9f0d040f72
 --- /dev/null
 +++ b/base/task/sequence_manager/deadline_scheduler_unittest.cc
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,216 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
 +#include "base/task/sequence_manager/deadline_policy.h"
 +
++#include <thread>
 +#include <vector>
 +
 +#include "base/message_loop/message_pump_default.h"
@@ -618,6 +617,7 @@ index 0000000000..ec601d755d
 +#include "base/task/sequence_manager/sequence_manager.h"
 +#include "base/task/sequence_manager/task_queue.h"
 +#include "base/test/task_environment.h"
++#include "base/threading/platform_thread.h"
 +#include "base/time/time.h"
 +#include "build/build_config.h"
 +#include "testing/gtest/include/gtest/gtest.h"
@@ -772,16 +772,58 @@ index 0000000000..ec601d755d
 +    bridge.Shutdown();
 +  }
 +}
++TEST(RtwqWinBridgeTest, DirectHighResWaitAndEarlySignal) {
++  RtwqWinBridge bridge;
++  RtwqBridgeConfig config;
++  config.mmcss_class = "Games";
++  ASSERT_TRUE(bridge.Initialize(config));
++
++  const int kDelaysMs[] = {3, 6};
++  for (int delay_ms : kDelaysMs) {
++    WaitableEvent event(WaitableEvent::ResetPolicy::AUTOMATIC,
++                        WaitableEvent::InitialState::NOT_SIGNALED);
++    const TimeTicks start = TimeTicks::Now();
++    const TimeTicks target = start + Milliseconds(delay_ms);
++    bool woke_by_event = true;
++    ASSERT_TRUE(
++        bridge.WaitForEventOrDelayedWakeup(&event, target, start, &woke_by_event));
++    const TimeDelta elapsed = TimeTicks::Now() - start;
++    EXPECT_FALSE(woke_by_event);
++    EXPECT_GE(elapsed, Milliseconds(delay_ms) - Microseconds(500));
++    EXPECT_LT(elapsed, Milliseconds(delay_ms + 8));
++  }
++  EXPECT_GE(bridge.GetStatus().timer_wakeups, 2u);
++
++  // Verify early wake-up on external WaitableEvent::Signal().
++  {
++    WaitableEvent event(WaitableEvent::ResetPolicy::AUTOMATIC,
++                        WaitableEvent::InitialState::NOT_SIGNALED);
++    std::thread signaler([&event]() {
++      PlatformThread::Sleep(Milliseconds(4));
++      event.Signal();
++    });
++    const TimeTicks start = TimeTicks::Now();
++    bool woke_by_event = false;
++    ASSERT_TRUE(bridge.WaitForEventOrDelayedWakeup(
++        &event, start + Milliseconds(50), start, &woke_by_event));
++    const TimeDelta elapsed = TimeTicks::Now() - start;
++    signaler.join();
++    EXPECT_TRUE(woke_by_event);
++    EXPECT_LT(elapsed, Milliseconds(30));
++  }
++
++  bridge.Shutdown();
++}
 +#endif  // BUILDFLAG(IS_WIN)
 +
 +}  // namespace
 +}  // namespace base::sequence_manager
 diff --git a/base/task/sequence_manager/rtwq_win_bridge.cc b/base/task/sequence_manager/rtwq_win_bridge.cc
 new file mode 100644
-index 0000000000..fd6082a320
+index 0000000000..bc40b57282
 --- /dev/null
 +++ b/base/task/sequence_manager/rtwq_win_bridge.cc
-@@ -0,0 +1,835 @@
+@@ -0,0 +1,937 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -795,6 +837,7 @@ index 0000000000..fd6082a320
 +#include <rtworkq.h>
 +
 +#include <algorithm>
++#include <array>
 +#include <atomic>
 +#include <condition_variable>
 +#include <cstdint>
@@ -1065,9 +1108,11 @@ index 0000000000..fd6082a320
 +  std::condition_variable drain_cv;
 +
 +  bool initialized = false;
++  std::atomic<bool> initialized_atomic{false};
 +  bool rtwq_started = false;
 +  std::atomic<bool> stopping{false};
 +  bool is_foreground = true;
++  std::atomic<bool> is_foreground_atomic{true};
 +
 +  DWORD work_queue_id = 0;
 +  bool work_queue_locked = false;
@@ -1269,6 +1314,7 @@ index 0000000000..fd6082a320
 +    {
 +      std::lock_guard<std::mutex> lock(mutex);
 +      initialized = true;
++      initialized_atomic.store(true, std::memory_order_release);
 +    }
 +
 +    SetForeground(true);
@@ -1277,6 +1323,7 @@ index 0000000000..fd6082a320
 +
 +  void ApplyThreadForegroundStateLocked(bool foreground) {
 +    is_foreground = foreground;
++    is_foreground_atomic.store(foreground, std::memory_order_release);
 +    if (foreground) {
 +      if (!wide_mmcss_class.empty() && !mmcss_thread_handle &&
 +          pAvSetMmThreadCharacteristicsW) {
@@ -1302,7 +1349,19 @@ index 0000000000..fd6082a320
 +                static_cast<ULONG>(p_core_cpu_set_ids.size()))) {
 +          p_core_pinned = true;
 +          if (!p_core_procs.empty()) {
-+            PROCESSOR_NUMBER ideal = p_core_procs[0];
++            size_t non_cpu0_count = 0;
++            for (const auto& proc : p_core_procs) {
++              if (!(proc.Group == 0 && proc.Number == 0)) {
++                ++non_cpu0_count;
++              }
++            }
++            const size_t pool_size =
++                non_cpu0_count > 0 ? non_cpu0_count : p_core_procs.size();
++            const size_t idx =
++                static_cast<size_t>(::GetCurrentProcessId() ^
++                                    ::GetCurrentThreadId()) %
++                pool_size;
++            PROCESSOR_NUMBER ideal = p_core_procs[idx];
 +            ::SetThreadIdealProcessorEx(::GetCurrentThread(), &ideal, nullptr);
 +          }
 +        }
@@ -1424,6 +1483,82 @@ index 0000000000..fd6082a320
 +    return true;
 +  }
 +
++  bool WaitForEventOrDelayedWakeup(WaitableEvent* wake_event,
++                                   TimeTicks delayed_run_time,
++                                   TimeTicks now,
++                                   bool* woke_by_event) {
++    if (!initialized_atomic.load(std::memory_order_acquire) ||
++        stopping.load(std::memory_order_acquire) || !h_timer || !wake_event) {
++      return false;
++    }
++
++    int64_t delay_us = (delayed_run_time - now).InMicroseconds();
++    if (delay_us <= 0) {
++      return false;
++    }
++    if (delay_us < 100) {
++      delay_us = 100;
++    }
++
++    LARGE_INTEGER due;
++    due.QuadPart = -(delay_us * 10LL);
++    if (!::SetWaitableTimer(h_timer, &due, 0, nullptr, nullptr, FALSE)) {
++      return false;
++    }
++
++    HANDLE deadline_handle = nullptr;
++    if (config.enable_idle_deadline_hints &&
++        deadline_api_mode.load(std::memory_order_acquire) == 2 &&
++        is_foreground_atomic.load(std::memory_order_acquire) &&
++        delay_us >= 2000 && pRtwqSetDeadline2 && pRtwqCancelDeadline) {
++      const LONGLONG now_hns = QueryNowHns();
++      if (now_hns > 0) {
++        const int64_t delay_hns = std::clamp<int64_t>(
++            delay_us * 10LL, kMinDeadlineHns, kMaxDeadlineHns);
++        const LONGLONG abs_deadline_hns = now_hns + delay_hns;
++        const LONGLONG abs_pre_deadline_hns =
++            now_hns + std::max<int64_t>(0, delay_hns - 10000LL);
++        const HRESULT hr = pRtwqSetDeadline2(
++            work_queue_id, abs_deadline_hns, abs_pre_deadline_hns,
++            &deadline_handle);
++        last_deadline_hr.store(hr, std::memory_order_relaxed);
++        if (FAILED(hr) || deadline_handle == nullptr) {
++          deadline_api_mode.store(0, std::memory_order_release);
++          deadline_handle = nullptr;
++        } else {
++          deadline_updates.fetch_add(1, std::memory_order_relaxed);
++        }
++      }
++    }
++
++    std::array<HANDLE, 2> handles = {wake_event->handle(), h_timer};
++    const DWORD wait_res = ::WaitForMultipleObjects(
++        static_cast<DWORD>(handles.size()), handles.data(), FALSE, INFINITE);
++
++    if (deadline_handle != nullptr) {
++      pRtwqCancelDeadline(deadline_handle);
++      deadline_cancels.fetch_add(1, std::memory_order_relaxed);
++    }
++
++    if (wait_res == WAIT_OBJECT_0) {
++      ::CancelWaitableTimer(h_timer);
++      if (woke_by_event) {
++        *woke_by_event = true;
++      }
++      return true;
++    }
++    if (wait_res == WAIT_OBJECT_0 + 1) {
++      timer_wakeups.fetch_add(1, std::memory_order_relaxed);
++      if (woke_by_event) {
++        *woke_by_event = false;
++      }
++      return true;
++    }
++
++    ::CancelWaitableTimer(h_timer);
++    return false;
++  }
++
 +  void CancelDelayedWakeup() {
 +    std::lock_guard<std::mutex> lock(mutex);
 +    CancelIdleDeadlineLocked();
@@ -1473,6 +1608,7 @@ index 0000000000..fd6082a320
 +        return;
 +      }
 +      stopping.store(true, std::memory_order_release);
++      initialized_atomic.store(false, std::memory_order_release);
 +      initialized = false;
 +      CancelIdleDeadlineLocked();
 +      if (timer_armed && timer_key != 0 && pRtwqCancelWorkItem) {
@@ -1598,6 +1734,14 @@ index 0000000000..fd6082a320
 +  impl_->CancelDelayedWakeup();
 +}
 +
++bool RtwqWinBridge::WaitForEventOrDelayedWakeup(WaitableEvent* wake_event,
++                                                TimeTicks delayed_run_time,
++                                                TimeTicks now,
++                                                bool* woke_by_event) {
++  return impl_->WaitForEventOrDelayedWakeup(wake_event, delayed_run_time, now,
++                                            woke_by_event);
++}
++
 +bool RtwqWinBridge::is_initialized() const {
 +  std::lock_guard<std::mutex> lock(impl_->mutex);
 +  return impl_->initialized;
@@ -1619,10 +1763,10 @@ index 0000000000..fd6082a320
 +}  // namespace base::sequence_manager
 diff --git a/base/task/sequence_manager/rtwq_win_bridge.h b/base/task/sequence_manager/rtwq_win_bridge.h
 new file mode 100644
-index 0000000000..3eb95865ad
+index 0000000000..1d32cb2510
 --- /dev/null
 +++ b/base/task/sequence_manager/rtwq_win_bridge.h
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,121 @@
 +// Copyright 2026 The Chromium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1644,8 +1788,8 @@ index 0000000000..3eb95865ad
 +namespace sequence_manager {
 +
 +struct BASE_EXPORT RtwqBridgeConfig {
-+  // MMCSS task class (e.g., "Pro Audio", "Audio", "Games", or ""/"none").
-+  std::string mmcss_class = "Pro Audio";
++  // MMCSS task class (e.g., "Games", "Pro Audio", "Audio", or ""/"none").
++  std::string mmcss_class = "Games";
 +  int32_t mmcss_base_priority = 0;
 +  bool use_private_work_queue = false;
 +  bool prefer_p_cores = true;
@@ -1720,6 +1864,16 @@ index 0000000000..3eb95865ad
 +  // after waking up.
 +  void CancelDelayedWakeup();
 +
++  // Lock-free direct wait on {wake_event, high-res waitable timer}, avoiding
++  // RTWQ callback worker thread hops and mutex acquisitions in steady state.
++  // Returns true if waiting completed (woke_by_event = true if wake_event
++  // fired first, false if delayed_run_time expired); false if caller should
++  // fall back to WaitableEvent::TimedWait().
++  bool WaitForEventOrDelayedWakeup(WaitableEvent* wake_event,
++                                   TimeTicks delayed_run_time,
++                                   TimeTicks now,
++                                   bool* woke_by_event = nullptr);
++
 +  bool is_initialized() const;
 +  bool is_mmcss_active() const;
 +  bool is_using_high_res_timer() const;
@@ -1772,7 +1926,7 @@ index 0c638aa28c..0e5bc9ae7f 100644
  
  class BASE_EXPORT SequenceManager::Settings::Builder {
 diff --git a/base/task/sequence_manager/sequence_manager_impl.cc b/base/task/sequence_manager/sequence_manager_impl.cc
-index 41e2ae19dc..969b07782f 100644
+index 41e2ae19dc..12a02f0b03 100644
 --- a/base/task/sequence_manager/sequence_manager_impl.cc
 +++ b/base/task/sequence_manager/sequence_manager_impl.cc
 @@ -388,12 +388,27 @@ void SequenceManagerImpl::MoveReadyDelayedTasksToWorkQueues(LazyNow* lazy_now) {
@@ -1808,18 +1962,29 @@ index 41e2ae19dc..969b07782f 100644
  }
  
  void SequenceManagerImpl::OnBeginNestedRunLoop() {
-@@ -494,6 +509,10 @@ SequenceManagerImpl::SelectNextTaskImpl(LazyNow& lazy_now,
+@@ -494,9 +509,21 @@ SequenceManagerImpl::SelectNextTaskImpl(LazyNow& lazy_now,
    TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("sequence_manager"),
                 "SequenceManagerImpl::SelectNextTask");
  
-+  if (IsAdaptiveDeadlineMode(main_thread_only().selector.scheduling_mode())) {
++  const bool adaptive_mode =
++      IsAdaptiveDeadlineMode(main_thread_only().selector.scheduling_mode());
++  if (adaptive_mode &&
++      (lazy_now.has_value() ||
++       main_thread_only().selector.NeedsSelectionReferenceTime())) {
 +    main_thread_only().selector.SetSelectionReferenceTime(lazy_now.Now());
 +  }
 +
    ReloadEmptyWorkQueues();
    MoveReadyDelayedTasksToWorkQueues(&lazy_now);
  
-@@ -556,8 +575,10 @@ SequenceManagerImpl::SelectNextTaskImpl(LazyNow& lazy_now,
++  if (adaptive_mode && lazy_now.has_value()) {
++    main_thread_only().selector.SetSelectionReferenceTime(lazy_now.Now());
++  }
++
+   // If we sampled now, check if it's time to reclaim memory next time we go
+   // idle.
+   if (lazy_now.has_value() &&
+@@ -556,8 +583,10 @@ SequenceManagerImpl::SelectNextTaskImpl(LazyNow& lazy_now,
          executing_task.pending_task,
          executing_task.task_queue->task_execution_trace_logger(),
          executing_task.priority,
@@ -1832,7 +1997,7 @@ index 41e2ae19dc..969b07782f 100644
          executing_task.task_queue_name);
    }
  }
-@@ -569,6 +590,10 @@ void SequenceManagerImpl::DidRunTask(LazyNow& lazy_now) {
+@@ -569,6 +598,10 @@ void SequenceManagerImpl::DidRunTask(LazyNow& lazy_now) {
        *main_thread_only().task_execution_stack.rbegin();
  
    NotifyDidProcessTask(&executing_task, &lazy_now);
@@ -1843,7 +2008,7 @@ index 41e2ae19dc..969b07782f 100644
    main_thread_only().task_execution_stack.pop_back();
  
    if (main_thread_only().nesting_depth == 0) {
-@@ -884,6 +909,44 @@ void SequenceManagerImpl::RemoveTaskObserver(TaskObserver* task_observer) {
+@@ -884,6 +917,44 @@ void SequenceManagerImpl::RemoveTaskObserver(TaskObserver* task_observer) {
    main_thread_only().task_observers.RemoveObserver(task_observer);
  }
  
@@ -2146,10 +2311,10 @@ index b95113b17d..9e46ae1f7c 100644
    if (!highest_priority.has_value()) {
      return nullptr;
 diff --git a/base/task/sequence_manager/task_queue_selector.h b/base/task/sequence_manager/task_queue_selector.h
-index 9a651cb1b0..a97e72f668 100644
+index 9a651cb1b0..bf7620fb68 100644
 --- a/base/task/sequence_manager/task_queue_selector.h
 +++ b/base/task/sequence_manager/task_queue_selector.h
-@@ -66,6 +66,17 @@ class BASE_EXPORT TaskQueueSelector : public WorkQueueSets::Observer {
+@@ -66,6 +66,22 @@ class BASE_EXPORT TaskQueueSelector : public WorkQueueSets::Observer {
    WorkQueue* SelectWorkQueueToService(
        SelectTaskOption option = SelectTaskOption::kDefault);
  
@@ -2160,6 +2325,11 @@ index 9a651cb1b0..a97e72f668 100644
 +    immediate_work_queue_sets_.set_last_reference_time(now);
 +    delayed_work_queue_sets_.set_last_reference_time(now);
 +  }
++  bool NeedsSelectionReferenceTime() const {
++    return selection_reference_time_.is_null() ||
++           immediate_work_queue_sets_.has_dynamic_deadline_queues() ||
++           delayed_work_queue_sets_.has_dynamic_deadline_queues();
++  }
 +  WorkQueue* SelectWorkQueueToServiceWithDeadline(
 +      TimeTicks now,
 +      SelectTaskOption option = SelectTaskOption::kDefault);
@@ -2167,7 +2337,7 @@ index 9a651cb1b0..a97e72f668 100644
    // Serialize the selector state for tracing/debugging.
    DictValue AsValue() const;
  
-@@ -256,6 +267,9 @@ class BASE_EXPORT TaskQueueSelector : public WorkQueueSets::Observer {
+@@ -256,6 +272,9 @@ class BASE_EXPORT TaskQueueSelector : public WorkQueueSets::Observer {
    WorkQueueSets delayed_work_queue_sets_;
    WorkQueueSets immediate_work_queue_sets_;
    int immediate_starvation_count_ = 0;

@@ -4,14 +4,14 @@ This repository packages a cumulative patch set and benchmark harness to build a
 
 1. **`legacy` (Baseline Blink Scheduler)**: Stock Chromium priority-based `TaskQueueSelector` and `MessagePumpDefault`.
 2. **`adaptive` (Upgraded Adaptive Deadline Scheduler)**: `SequenceManager` unified EDF scheduler with configurable `admission_guard_floor`, dynamic `approaching_threshold_ratio`, `allow_budget_relaxation_above_nominal`, and optional dynamic EWMA budget contraction/deferral.
-3. **`rtwq` (Adaptive Deadline + Windows RTWQ/MMCSS OS Bridge)**: Mode 2's EDF core combined with `base::sequence_manager::RtwqWinBridge` (dynamic `RTWorkQ.dll` + `Avrt.dll`, MMCSS `Pro Audio` priority protection, hybrid P-core `CpuSet` pinning on foreground renderers, high-resolution waitable timers + `RtwqPutWaitingWorkItem`, and idle-only `RtwqSetDeadline2` hints).
+3. **`rtwq` (Adaptive Deadline + Windows RTWQ/MMCSS OS Bridge)**: Mode 2's EDF core combined with `base::sequence_manager::RtwqWinBridge` (dynamic `RTWorkQ.dll` + `Avrt.dll`, MMCSS `Games` default priority protection, hybrid P-core `CpuSet` pinning with distributed non-CPU0 ideal processor assignment, lock-free direct `WaitForMultipleObjects` wait on high-res waitable timers, and idle-only `RtwqSetDeadline2` hints).
 
 ---
 
 ## 1. Base Chromium Revision & Files Included
 
 - **Base Tip-of-Tree Commit**: `e67f4ba268d8ab51eec526dd7e1a7b09a4ffd1b1` (`[Actor] Preserve active tab selection across background detachment`, Chromium `161.0.8196.0`)
-- **Cumulative Scheduler Patch**: [`patches/unified_adbs_rtwq_scheduler.patch`](patches/unified_adbs_rtwq_scheduler.patch) (`39` files: `33` modified + `6` new; `2,984` insertions / `53` deletions)
+- **Cumulative Scheduler Patch**: [`patches/unified_adbs_rtwq_scheduler.patch`](patches/unified_adbs_rtwq_scheduler.patch) (`39` files: `33` modified + `6` new; `3,151` insertions / `53` deletions)
 - **Optional Local SDK Patch**: [`patches/win_sdk_26100_compat.patch`](patches/win_sdk_26100_compat.patch) (`4` files allowing builds with Windows SDK `10.0.26100.0` instead of `10.0.28000.0` under VS 2026)
 - **GN Build Config**: [`configs/args.release_pgo.gn`](configs/args.release_pgo.gn)
 - **3-Way Benchmark Harness & Telemetry**: [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py), [`benchmarks/win_telemetry.py`](benchmarks/win_telemetry.py), [`benchmarks/test_win_telemetry.py`](benchmarks/test_win_telemetry.py)
@@ -94,22 +94,22 @@ autoninja -C out\Release_PGO chrome
 - `--blink-adaptive-guard-ms=<int>` — Overrides `admission_guard_floor` in ms (default `17`; `0` = pure EDF).
 - `--blink-adaptive-promo-ratio=<float>` — Overrides `approaching_threshold_ratio` in `[0.0, 1.0]` (default `0.25`).
 - `--blink-adaptive-relax-above-nominal` — Allows budgets to relax above nominal up to `max_deadline`.
-- `--blink-rtwq-mmcss-class=<string>` — MMCSS class (`Pro Audio` default, `Audio`, `Games`, or `none`).
+- `--blink-rtwq-mmcss-class=<string>` — MMCSS class (`Games` default, `Pro Audio`, `Audio`, or `none`).
 - `--blink-rtwq-private-queue` — Uses private `RTWQ_STANDARD_WORKQUEUE` instead of shared MMCSS work queue.
 - `--blink-rtwq-disable-pcore-pin` — Disables foreground P-core `SetThreadSelectedCpuSets` pinning.
 - `--blink-rtwq-disable-deadline-hints` — Disables idle-only `RtwqSetDeadline2` hints.
 
 ---
 
-## 5. Verified Unit Tests & Runtime Checks (`v1-baseline`)
+## 5. Verified Unit Tests & Runtime Checks (`v2-rtwq-optimized`)
 
 - **Unit Tests (`out\Release_Test`)**:
-  - `.\out\Release_Test\base_unittests.exe --gtest_filter="*SequenceManager*:*TaskQueue*:*Deadline*:*Rtwq*:*MessagePumpDefault*"` -> **418 / 418 PASSED**
-  - `.\out\Release_Test\blink_platform_unittests.exe --gtest_filter="*MainThreadScheduler*:*AdaptiveDeadline*"` -> **120 / 120 PASSED**
+  - `.\out\Release_Test\base_unittests.exe --gtest_filter="*SequenceManager*:*TaskQueue*:*Deadline*:*Rtwq*:*MessagePumpDefault*"` -> **419 / 419 PASSED** (includes `DirectHighResWaitAndEarlySignal` and full process/timer coverage)
+  - `.\out\Release_Test\blink_platform_unittests.exe --gtest_filter="*MainThreadScheduler*:*AdaptiveDeadline*"` -> **120 / 120 PASSED**.
 - **Official PGO Binary Verification (`out\Release_PGO\chrome.exe`)**:
-  - `legacy`: `Modules=[]`, `MaxThreadPri=11`
-  - `adaptive`: `Modules=[]`, `MaxThreadPri=15` (`kRealtimeAudio`)
-  - `rtwq` (sandboxed & `--no-sandbox`): `Modules=[RTWorkQ.dll, Avrt.dll]`, `MaxThreadPri=16` (confirmed working inside the Windows renderer sandbox)
+  - `legacy`: `MaxThreadPri=15` (`Modules=[]`)
+  - `adaptive`: `MaxThreadPri=15` (`kRealtimeAudio`)
+  - `rtwq`: `MaxThreadPri=17` (MMCSS `Games`), `RTWorkQ.dll` + `Avrt.dll` loaded cleanly inside the Windows renderer sandbox.
 
 ---
 
@@ -130,9 +130,9 @@ autoninja -C out\Release_PGO chrome
 python3.bat .\benchmarks\run_speedometer_abc.py --rounds 4 --iterations 5 --warm-profile --cooldown-sec 15 --modes legacy,adaptive,rtwq --output-json speedometer3_phase2_uncontended.json
 ```
 
-### Contended Speedometer 3.1 (6 Background CPU-Burn Processes, Interleaved 4 Rounds × 5 Iterations)
+### Contended Speedometer 3.1 (6 Background CPU-Burn Processes, PL1-Preheated Interleaved Rounds)
 ```powershell
-python3.bat .\benchmarks\run_speedometer_abc.py --rounds 4 --iterations 5 --warm-profile --cooldown-sec 15 --bg-noise-threads 6 --modes legacy,adaptive,rtwq --output-json speedometer3_phase2_contended.json
+python3.bat .\benchmarks\run_speedometer_abc.py --rounds 4 --iterations 5 --warm-profile --cooldown-sec 15 --bg-noise-threads 6 --noise-preheat-sec 25 --modes legacy,adaptive,rtwq --output-json speedometer3_phase3_contended.json
 ```
 
 *(Optional: pass `--trace-dir .\traces` to capture Chrome startup Perfetto traces `<mode>_r<round>.json` across `toplevel,blink,scheduler,latencyInfo`, or run `python3.bat .\benchmarks\test_win_telemetry.py` to verify OS telemetry self-tests.)*

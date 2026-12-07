@@ -1,10 +1,10 @@
-# Chromium Unified Adaptive Deadline & Windows RTWQ Scheduler (`v1-baseline`)
+# Chromium Unified Adaptive Deadline & Windows RTWQ Scheduler (`v2-rtwq-optimized`)
 
 A reproducible cumulative patch set and benchmark harness integrating three Blink main-thread schedulers into a single official PGO + ThinLTO Chromium binary selected at runtime via `--blink-scheduler-mode`:
 
 1. **`legacy`** — Stock Chromium priority-based `TaskQueueSelector` and `MessagePumpDefault`.
 2. **`adaptive`** — Adaptive Deadline-Based Scheduler (`ADBS`): unified EDF `SequenceManager` scheduling with configurable admission guard (`admission_guard_floor`), dynamic urgency promotion (`approaching_threshold_ratio`), budget relaxation, and optional dynamic EWMA contraction/deferral.
-3. **`rtwq`** — `adaptive` EDF core paired with `base::sequence_manager::RtwqWinBridge` (dynamic `RTWorkQ.dll` + `Avrt.dll`, MMCSS `Pro Audio` priority protection, hybrid P-core `SetThreadSelectedCpuSets` pinning on foreground renderers, high-resolution waitable timers + `RtwqPutWaitingWorkItem`, and idle-only `RtwqSetDeadline2` hints — all working inside the Windows renderer sandbox).
+3. **`rtwq`** — `adaptive` EDF core paired with `base::sequence_manager::RtwqWinBridge` (dynamic `RTWorkQ.dll` + `Avrt.dll`, contention-safe MMCSS `Games` default priority protection, hybrid P-core `SetThreadSelectedCpuSets` pinning with distributed non-CPU0 ideal processor assignment, lock-free direct `WaitForMultipleObjects` wait on high-resolution timers, and idle-only `RtwqSetDeadline2` hints — all working inside the Windows renderer sandbox).
 
 ---
 
@@ -13,7 +13,7 @@ A reproducible cumulative patch set and benchmark harness integrating three Blin
 - **Base Commit:** `e67f4ba268d8ab51eec526dd7e1a7b09a4ffd1b1` (`[Actor] Preserve active tab selection across background detachment`, Chromium `161.0.8196.0`)
 - **Build Configuration:** `is_official_build = true`, `chrome_pgo_phase = 2`, `use_thin_lto = true`, `thin_lto_enable_optimizations = true` ([`configs/args.release_pgo.gn`](configs/args.release_pgo.gn))
 - **Unit Tests (`out\Release_Test`):**
-  - `base_unittests.exe --gtest_filter="*SequenceManager*:*TaskQueue*:*Deadline*:*Rtwq*:*MessagePumpDefault*"`: **418 / 418 PASSED**
+  - `base_unittests.exe --gtest_filter="*SequenceManager*:*TaskQueue*:*Deadline*:*Rtwq*:*MessagePumpDefault*"`: **419 / 419 PASSED**
   - `blink_platform_unittests.exe --gtest_filter="*MainThreadScheduler*:*AdaptiveDeadline*"`: **120 / 120 PASSED**
 
 ---
@@ -64,6 +64,30 @@ To cancel Lunar Lake PL2 → PL1 thermal throttling across a 30-iteration run, c
 
 ---
 
+## Phase 3 Optimized RTWQ Results (`v2-rtwq-optimized`, `--disable-field-trial-config --warm-profile`)
+
+Phase 3 optimizations: lock-free direct `WaitForMultipleObjects` wait on `{event, high-res timer}` removing the RTWQ worker-thread hop and per-sleep mutex locks, contention-safe MMCSS `Games` default (eliminating `Pro Audio`'s 20% starvation throttle), spread non-CPU0 ideal P-core assignment, and lazy `SelectionReferenceTime` QPC sampling.
+
+### Uncontended (2 Interleaved Rounds × 4 Iterations — [`benchmarks/results/phase3_uncontended.json`](benchmarks/results/phase3_uncontended.json))
+
+| Mode | Mean | Warm | Median | Delta (`p`) | Async p95 / p99 | LoAF # | Power | J/iter | Score/W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `legacy` | 30.62 | 32.62 | 32.57 | baseline | 12.13 / 14.56 ms | 30.0 | 14.0 W | 44.8 J | 2.194 |
+| `adaptive` | 32.35 | 34.46 | **34.27** | **+5.66%** (`0.0322`) | 11.54 / **13.38 ms** | 26.5 | 13.8 W | 44.4 J | 2.342 |
+| `rtwq` | **32.44** | **34.56** | 34.25 | **+5.94%** (`0.0127`) | **11.15** / 13.48 ms | **25.0** | **12.5 W** | **40.8 J (-8.9%)** | **2.599 (+18.5%)** |
+
+### PL1-Preheated Contended — 6 CPU-Burn Processes (2 Rounds × 4 Iters, `--noise-preheat-sec 25` — [`benchmarks/results/phase3_contended.json`](benchmarks/results/phase3_contended.json))
+
+| Mode | Mean | Warm | Median | Delta | Async p95 / p99 | LoAF # / Block ms | Cyc/Pt | CtxSw/it | Power | Score/W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `legacy` | 17.39 | 18.60 | 18.64 | baseline | 25.80 / 29.58 ms | 101.5 / 439.5 ms | 1.310B | 37,397 | 16.9 W | 1.027 |
+| `adaptive` | 18.45 | 19.72 | 19.49 | **+6.10%** | 23.62 / 27.43 ms | 96.0 / 316.0 ms | 1.237B | 36,073 | 17.0 W | 1.085 |
+| `rtwq` | **18.99** | **20.25** | **19.81** | **+9.26%** | **22.79 / 25.93 ms** | **94.5 / 297.7 ms (-32%)** | **1.170B (-10.7%)** | **35,527** | 17.0 W | **1.116 (+8.7%)** |
+
+*(With 25s pre-heat burning down PL2 turbo beforehand, all contended runs operated at 16.9–17.0 W PL1 steady state.)*
+
+---
+
 ## Repository Layout
 
 | Path | Purpose |
@@ -76,7 +100,7 @@ To cancel Lunar Lake PL2 → PL1 thermal throttling across a 30-iteration run, c
 | [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py) | Thermally-balanced interleaved 3-way Speedometer 3.1 runner with LoAF/Async tail-latency & OS telemetry |
 | [`benchmarks/win_telemetry.py`](benchmarks/win_telemetry.py) | Zero-dependency Windows x64 process-tree (`NtQuerySystemInformation`), cycle, priority, and PDH power sampler |
 | [`benchmarks/test_win_telemetry.py`](benchmarks/test_win_telemetry.py) | Unit/smoke test for `ProcessTreeMonitor` and `SystemPowerMonitor` |
-| [`benchmarks/results/`](benchmarks/results/) | Captured `v1-baseline` and `phase2` JSON results |
+| [`benchmarks/results/`](benchmarks/results/) | Captured `v1-baseline`, `phase2`, and `phase3` JSON results |
 | [`REPRODUCE.md`](REPRODUCE.md) | Full build, flag reference, and reproduction instructions |
 
 ---
