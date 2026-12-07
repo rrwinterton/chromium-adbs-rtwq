@@ -1,0 +1,3988 @@
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+index c17cc5c25d..206fb9b172 100644
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -823,6 +823,7 @@ component("base") {
+     "task/sequence_manager/associated_thread_id.h",
+     "task/sequence_manager/atomic_flag_set.cc",
+     "task/sequence_manager/atomic_flag_set.h",
++    "task/sequence_manager/deadline_policy.h",
+     "task/sequence_manager/delayed_task_handle_delegate.cc",
+     "task/sequence_manager/delayed_task_handle_delegate.h",
+     "task/sequence_manager/enqueue_order.h",
+@@ -1946,6 +1947,8 @@ component("base") {
+       "synchronization/waitable_event_watcher_win.cc",
+       "synchronization/waitable_event_win.cc",
+       "system/sys_info_win.cc",
++      "task/sequence_manager/rtwq_win_bridge.cc",
++      "task/sequence_manager/rtwq_win_bridge.h",
+       "threading/platform_thread_metrics_win.cc",
+       "threading/platform_thread_win.cc",
+       "threading/platform_thread_win.h",
+@@ -4175,6 +4178,7 @@ test("base_unittests") {
+     "task/responsiveness/watcher_unittest.cc",
+     "task/scoped_set_task_priority_for_current_thread_unittest.cc",
+     "task/sequence_manager/atomic_flag_set_unittest.cc",
++    "task/sequence_manager/deadline_scheduler_unittest.cc",
+     "task/sequence_manager/sequence_manager_impl_unittest.cc",
+     "task/sequence_manager/task_order_unittest.cc",
+     "task/sequence_manager/task_queue_selector_unittest.cc",
+diff --git a/base/message_loop/message_pump.cc b/base/message_loop/message_pump.cc
+index d84747f4db..15b4fe863b 100644
+--- a/base/message_loop/message_pump.cc
++++ b/base/message_loop/message_pump.cc
+@@ -298,4 +298,8 @@ bool MessagePump::IsAsyncIOSupported() {
+   return false;
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++void MessagePump::SetRtwqWinBridge(sequence_manager::RtwqWinBridge* bridge) {}
++#endif
++
+ }  // namespace base
+diff --git a/base/message_loop/message_pump.h b/base/message_loop/message_pump.h
+index b4c1fdd8df..f1923dd50f 100644
+--- a/base/message_loop/message_pump.h
++++ b/base/message_loop/message_pump.h
+@@ -22,6 +22,12 @@ namespace base {
+ class IOWatcher;
+ class TimeTicks;
+ 
++#if BUILDFLAG(IS_WIN)
++namespace sequence_manager {
++class RtwqWinBridge;
++}
++#endif
++
+ class BASE_EXPORT MessagePump {
+  public:
+   using MessagePumpFactory = std::unique_ptr<MessagePump>();
+@@ -288,6 +294,12 @@ class BASE_EXPORT MessagePump {
+   // handling.
+   virtual bool IsAsyncIOSupported();
+ 
++#if BUILDFLAG(IS_WIN)
++  // Attaches a Windows RTWQ/MMCSS high-resolution wakeup bridge to a compatible
++  // MessagePump (such as MessagePumpDefault). Default implementation is a no-op.
++  virtual void SetRtwqWinBridge(sequence_manager::RtwqWinBridge* bridge);
++#endif
++
+   // May cause the message pump to busy loop for the specified duration. May not
+   // work for all message pump types, and is only an upper bound of busy looping
+   // time. This may be used to avoid sleeping when a short wait is
+diff --git a/base/message_loop/message_pump_default.cc b/base/message_loop/message_pump_default.cc
+index 91de6d431e..815d36d60a 100644
+--- a/base/message_loop/message_pump_default.cc
++++ b/base/message_loop/message_pump_default.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "base/message_loop/message_pump_default.h"
+ 
++#include <atomic>
+ #include <optional>
+ 
+ #include "base/auto_reset.h"
+@@ -16,6 +17,11 @@
+ #include "base/timer/elapsed_timer.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
++#include "partition_alloc/yield_processor.h"
++
++#if BUILDFLAG(IS_WIN)
++#include "base/task/sequence_manager/rtwq_win_bridge.h"
++#endif
+ 
+ #if BUILDFLAG(IS_APPLE)
+ #include <mach/thread_policy.h>
+@@ -82,23 +88,46 @@ void MessagePumpDefault::Run(Delegate* delegate) {
+     bool may_busy_loop = max_busy_loop_time_.is_positive();
+     if (may_busy_loop) {
+       before = base::TimeTicks::Now();
++      if (!next_work_info.delayed_run_time.is_max()) {
++        next_work_info.recent_now = before;
++      }
+     }
+ 
+-    bool should_busy_loop = ShouldBusyLoop();
++    bool should_busy_loop =
++        ShouldBusyLoop() ||
++        (!should_busy_loop_for_testing_.has_value() && may_busy_loop &&
++         next_work_info.remaining_delay() <= max_busy_loop_time_);
+     bool found_in_busy_loop = false;
+     bool woke_from_os = false;
++    auto wait_on_event = [&](const Delegate::NextWorkInfo& info) -> bool {
++#if BUILDFLAG(IS_WIN)
++      if (rtwq_bridge_ && !info.delayed_run_time.is_max()) {
++        const TimeTicks arm_now =
++            !info.recent_now.is_null() ? info.recent_now : TimeTicks::Now();
++        if (info.delayed_run_time > arm_now &&
++            rtwq_bridge_->ArmDelayedWakeup(info.delayed_run_time, arm_now,
++                                           &event_)) {
++          event_.Wait();
++          rtwq_bridge_->CancelDelayedWakeup();
++          return true;
++        }
++      }
++#endif
++      return event_.TimedWait(info.remaining_delay());
++    };
+     if (should_busy_loop) {
+       found_in_busy_loop =
+           BusyWaitOnEvent(before, next_work_info.remaining_delay());
+       if (!found_in_busy_loop) {
+         next_work_info.recent_now = base::TimeTicks::Now();
+-        woke_from_os = event_.TimedWait(next_work_info.remaining_delay());
++        woke_from_os = wait_on_event(next_work_info);
+       }
+     } else {
+-      woke_from_os = event_.TimedWait(next_work_info.remaining_delay());
++      woke_from_os = wait_on_event(next_work_info);
+     }
+ 
+     if (woke_from_os) {
++      event_signaled_.store(false, std::memory_order_relaxed);
+       MessagePumpWakeupCounter::GetForCurrentThread().RecordWakeup();
+     }
+ 
+@@ -129,10 +158,20 @@ void MessagePumpDefault::Quit() {
+   keep_running_ = false;
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++void MessagePumpDefault::SetRtwqWinBridge(
++    sequence_manager::RtwqWinBridge* bridge) {
++  rtwq_bridge_ = bridge;
++}
++#endif
++
+ void MessagePumpDefault::ScheduleWork() {
+   // Since this can be called on any thread, we need to ensure that our Run
+-  // loop wakes up.
++  // loop wakes up. Signal the kernel event first so that when BusyWaitOnEvent()
++  // observes `event_signaled_` with acquire ordering, `event_` is guaranteed to
++  // be in the signaled state and a single TimedWait(0) consumes it.
+   event_.Signal();
++  event_signaled_.store(true, std::memory_order_release);
+ }
+ 
+ void MessagePumpDefault::ScheduleDelayedWork(
+@@ -146,10 +185,14 @@ void MessagePumpDefault::ScheduleDelayedWork(
+ 
+ void MessagePumpDefault::RecordWaitTime(base::TimeDelta wait_time) {
+   last_wait_time_ = wait_time;
+-  constexpr float kAlpha = .9;
++  const base::TimeDelta clamped_wait_time =
++      max_busy_loop_time_.is_positive()
++          ? std::min(wait_time, max_busy_loop_time_ * 2)
++          : wait_time;
++  constexpr float kAlpha = .5f;
+   wait_time_exponential_moving_average_ =
+       kAlpha * wait_time_exponential_moving_average_ +
+-      (1. - kAlpha) * wait_time;
++      (1.f - kAlpha) * clamped_wait_time;
+ }
+ 
+ bool MessagePumpDefault::ShouldBusyLoop() const {
+@@ -192,10 +235,21 @@ bool MessagePumpDefault::BusyWaitOnEvent(base::TimeTicks before,
+                 "last_wait_time_ms", last_wait_time_.InMillisecondsF(),
+                 "wait_time_exponential_moving_average_ms",
+                 wait_time_exponential_moving_average_.InMillisecondsF());
+-    do {
+-      signaled = event_.TimedWait(base::TimeDelta());
+-    } while (!signaled &&
+-             (base::TimeTicks::Now() - before) < max_busy_loop_time);
++    uint32_t spin_count = 0;
++    for (;;) {
++      if (event_signaled_.load(std::memory_order_acquire)) {
++        event_signaled_.store(false, std::memory_order_relaxed);
++        signaled = event_.TimedWait(base::TimeDelta());
++        if (signaled) {
++          break;
++        }
++      }
++      if ((++spin_count & 31u) == 0 &&
++          (base::TimeTicks::Now() - before) >= max_busy_loop_time) {
++        break;
++      }
++      PA_YIELD_PROCESSOR;
++    }
+   }
+ 
+   if (should_sample) {
+diff --git a/base/message_loop/message_pump_default.h b/base/message_loop/message_pump_default.h
+index 473778cd63..f80d70005f 100644
+--- a/base/message_loop/message_pump_default.h
++++ b/base/message_loop/message_pump_default.h
+@@ -5,9 +5,11 @@
+ #ifndef BASE_MESSAGE_LOOP_MESSAGE_PUMP_DEFAULT_H_
+ #define BASE_MESSAGE_LOOP_MESSAGE_PUMP_DEFAULT_H_
+ 
++#include <atomic>
+ #include <optional>
+ 
+ #include "base/base_export.h"
++#include "base/memory/raw_ptr.h"
+ #include "base/message_loop/message_pump.h"
+ #include "base/synchronization/waitable_event.h"
+ #include "base/time/time.h"
+@@ -40,6 +42,10 @@ class BASE_EXPORT MessagePumpDefault : public MessagePump {
+     should_busy_loop_for_testing_ = should_busy_loop;
+   }
+ 
++#if BUILDFLAG(IS_WIN)
++  void SetRtwqWinBridge(sequence_manager::RtwqWinBridge* bridge) override;
++#endif
++
+  private:
+   // This flag is set to false when Run should return.
+   bool keep_running_;
+@@ -47,9 +53,18 @@ class BASE_EXPORT MessagePumpDefault : public MessagePump {
+   // Used to sleep until there is more work to do.
+   WaitableEvent event_;
+ 
++  // User-space mirror of `event_` used by `BusyWaitOnEvent()` to spin with
++  // processor pause hints instead of issuing a kernel syscall on every loop
++  // iteration.
++  std::atomic<bool> event_signaled_{false};
++
+   base::TimeDelta last_wait_time_;
+   base::TimeDelta wait_time_exponential_moving_average_;
+   std::optional<bool> should_busy_loop_for_testing_;
++
++#if BUILDFLAG(IS_WIN)
++  raw_ptr<sequence_manager::RtwqWinBridge> rtwq_bridge_ = nullptr;
++#endif
+ };
+ 
+ }  // namespace base
+diff --git a/base/task/sequence_manager/deadline_policy.h b/base/task/sequence_manager/deadline_policy.h
+new file mode 100644
+index 0000000000..9b6a939858
+--- /dev/null
++++ b/base/task/sequence_manager/deadline_policy.h
+@@ -0,0 +1,337 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BASE_TASK_SEQUENCE_MANAGER_DEADLINE_POLICY_H_
++#define BASE_TASK_SEQUENCE_MANAGER_DEADLINE_POLICY_H_
++
++#include <algorithm>
++#include <cstdint>
++
++#include "base/base_export.h"
++#include "base/task/sequence_manager/enqueue_order.h"
++#include "base/task/sequence_manager/task_order.h"
++#include "base/time/time.h"
++
++namespace base {
++namespace sequence_manager {
++
++// Controls whether TaskQueueSelector uses the legacy strict-priority discipline
++// or the adaptive Earliest-Deadline-First (EDF) discipline (optionally paired
++// with the Windows RTWQ/MMCSS OS bridge).
++enum class SchedulingMode : uint8_t {
++  kLegacyPriority = 0,
++  kAdaptiveDeadline = 1,
++  kAdaptiveDeadlineRtwq = 2,
++};
++
++constexpr bool IsAdaptiveDeadlineMode(SchedulingMode mode) {
++  return mode == SchedulingMode::kAdaptiveDeadline ||
++         mode == SchedulingMode::kAdaptiveDeadlineRtwq;
++}
++
++// Defines how a TaskQueue maps its priority and workload characteristics into
++// a relative deadline budget.
++struct BASE_EXPORT DeadlinePolicy {
++  // Current adaptive relative deadline budget assigned to tasks in this queue.
++  TimeDelta slack_budget = Microseconds(16667);
++
++  // Baseline nominal deadline derived from the queue's semantic priority.
++  TimeDelta nominal_deadline = Microseconds(16667);
++
++  // Minimum floor when contracting the deadline after deadline misses.
++  TimeDelta min_deadline = Milliseconds(1);
++
++  // Maximum ceiling when relaxing/deferring the deadline after early finishes.
++  TimeDelta max_deadline = Milliseconds(250);
++
++  // When remaining time to deadline drops below
++  // `slack_budget * approaching_threshold_ratio`, a long-deadline task is
++  // dynamically promoted so high-priority bursts cannot starve it indefinitely.
++  double approaching_threshold_ratio = 0.25;
++
++  // Exponentially weighted moving average (EWMA) of task execution duration
++  // in this queue, used to estimate whether a task will finish early or miss
++  // its deadline.
++  TimeDelta estimated_task_duration = Milliseconds(1);
++
++  // Optional admission-guard floor (default 17ms for 60Hz UI frames, or 0 for
++  // pure EDF) preventing contracted normal/low queues from preempting newly
++  // arriving BeginMainFrame or Input tasks.
++  TimeDelta admission_guard_floor = Milliseconds(17);
++
++  // Whether tasks in this queue can yield/defer to other runnable queues when
++  // finishing significantly ahead of their deadline.
++  bool allow_early_deferral = true;
++
++  // When true, early/on-time completions can relax `slack_budget` above
++  // `nominal_deadline` up to `max_deadline`.
++  bool allow_budget_relaxation_above_nominal = false;
++
++  // Original priority index kept as a secondary tie-breaker and for fallback.
++  uint8_t legacy_priority = 7;
++
++  bool operator==(const DeadlinePolicy& other) const = default;
++
++  static DeadlinePolicy Custom(TimeDelta nominal_sla,
++                               TimeDelta min_sla,
++                               TimeDelta max_sla,
++                               uint8_t legacy_priority = 7,
++                               bool allow_early_deferral = true,
++                               TimeDelta admission_guard_floor = TimeDelta()) {
++    DeadlinePolicy policy;
++    policy.slack_budget = nominal_sla;
++    policy.nominal_deadline = nominal_sla;
++    policy.min_deadline = min_sla;
++    policy.max_deadline = max_sla;
++    policy.legacy_priority = legacy_priority;
++    policy.allow_early_deferral = allow_early_deferral;
++    policy.admission_guard_floor = admission_guard_floor;
++    return policy;
++  }
++
++  // Maps Blink/SequenceManager QueuePriority levels to initial deadline
++  // budgets. Supports Blink's 11-level TaskPriority enum (0..10):
++  //   0 (kControlPriority)            ->   0 ms (immediate)
++  //   1 (kHighestPriority / Input)    ->   2 ms (ultra-low latency)
++  //   2 (kExtremelyHighPriority)      ->   4 ms (render-blocking)
++  //   3 (kVeryHighPriority)           ->   6 ms (urgent IPC / starved render)
++  //   4 (kHighPriorityContinuation)   ->   6 ms (high continuation)
++  //   5 (kHighPriority)               ->   8 ms (half frame budget)
++  //   6 (kNormalPriorityContinuation) ->  12 ms (normal continuation)
++  //   7 (kNormalPriority / Default)   -> 16.67 ms (1 frame @ 60Hz)
++  //   8 (kLowPriorityContinuation)    -> 33.33 ms (2 frames @ 60Hz)
++  //   9 (kLowPriority)               ->  50 ms (3 frames @ 60Hz)
++  //  10 (kBestEffortPriority / Idle)  -> 100 ms (background / idle)
++  static DeadlinePolicy FromPriority(uint8_t priority) {
++    DeadlinePolicy policy;
++    policy.legacy_priority = priority;
++    switch (priority) {
++      case 0:  // kControlPriority
++        policy.slack_budget = Milliseconds(0);
++        policy.nominal_deadline = Milliseconds(0);
++        policy.min_deadline = Milliseconds(0);
++        policy.max_deadline = Milliseconds(1);
++        policy.allow_early_deferral = false;
++        break;
++      case 1:  // kHighestPriority (Input / Compositor Gesture)
++        policy.slack_budget = Milliseconds(2);
++        policy.nominal_deadline = Milliseconds(2);
++        policy.min_deadline = Microseconds(500);
++        policy.max_deadline = Milliseconds(8);
++        policy.allow_early_deferral = false;
++        break;
++      case 2:  // kExtremelyHighPriority (Render-blocking)
++        policy.slack_budget = Milliseconds(4);
++        policy.nominal_deadline = Milliseconds(4);
++        policy.min_deadline = Milliseconds(3);
++        policy.max_deadline = Milliseconds(6);
++        policy.allow_early_deferral = false;
++        break;
++      case 3:  // kVeryHighPriority (Urgent IPC / Starved frame)
++        policy.slack_budget = Milliseconds(6);
++        policy.nominal_deadline = Milliseconds(6);
++        policy.min_deadline = Milliseconds(5);
++        policy.max_deadline = Milliseconds(8);
++        policy.allow_early_deferral = false;
++        break;
++      case 4:  // kHighPriorityContinuation
++        policy.slack_budget = Milliseconds(7);
++        policy.nominal_deadline = Milliseconds(7);
++        policy.min_deadline = Microseconds(6500);
++        policy.max_deadline = Milliseconds(10);
++        policy.allow_early_deferral = false;
++        break;
++      case 5:  // kHighPriority
++        policy.slack_budget = Milliseconds(8);
++        policy.nominal_deadline = Milliseconds(8);
++        policy.min_deadline = Microseconds(7500);
++        policy.max_deadline = Milliseconds(12);
++        policy.allow_early_deferral = false;
++        break;
++      case 6:  // kNormalPriorityContinuation
++        policy.slack_budget = Milliseconds(12);
++        policy.nominal_deadline = Milliseconds(12);
++        policy.min_deadline = Milliseconds(10);
++        policy.max_deadline = Milliseconds(16);
++        policy.allow_early_deferral = false;
++        break;
++      case 7:  // kNormalPriority / kDefaultPriority
++        policy.slack_budget = Microseconds(16667);
++        policy.nominal_deadline = Microseconds(16667);
++        policy.min_deadline = Milliseconds(14);
++        policy.max_deadline = Milliseconds(32);
++        policy.allow_early_deferral = false;
++        break;
++      case 8:  // kLowPriorityContinuation
++        policy.slack_budget = Microseconds(33333);
++        policy.nominal_deadline = Microseconds(33333);
++        policy.min_deadline = Milliseconds(24);
++        policy.max_deadline = Milliseconds(66);
++        policy.allow_early_deferral = true;
++        break;
++      case 9:  // kLowPriority
++        policy.slack_budget = Milliseconds(50);
++        policy.nominal_deadline = Milliseconds(50);
++        policy.min_deadline = Milliseconds(36);
++        policy.max_deadline = Milliseconds(100);
++        policy.allow_early_deferral = true;
++        break;
++      default:  // kBestEffortPriority (10+)
++        policy.slack_budget = Milliseconds(100);
++        policy.nominal_deadline = Milliseconds(100);
++        policy.min_deadline = Milliseconds(60);
++        policy.max_deadline = Milliseconds(250);
++        policy.allow_early_deferral = true;
++        break;
++    }
++    return policy;
++  }
++};
++
++// Sort key used by WorkQueueSets and TaskQueueSelector when operating in
++// `SchedulingMode::kAdaptiveDeadline`.
++//
++// Ordering is determined by:
++// 1. `effective_deadline`: Earliest deadline wins (EDF).
++// 2. `legacy_priority`: Higher semantic priority breaks ties.
++// 3. `task_order`: Older EnqueueOrder / delayed_run_time breaks remaining ties.
++struct BASE_EXPORT EffectiveDeadlineOrder {
++  static constexpr uint64_t PackSortKey(TimeTicks effective_deadline,
++                                        uint8_t legacy_priority) {
++    const uint64_t is_bg = (legacy_priority > 7) ? 1ULL : 0ULL;
++    const int64_t raw_us = effective_deadline.since_origin().InMicroseconds();
++    const uint64_t clamped_us =
++        raw_us <= 0
++            ? 0ULL
++            : (raw_us >= ((1LL << 58) - 1) ? ((1ULL << 58) - 1ULL)
++                                           : static_cast<uint64_t>(raw_us));
++    return (is_bg << 62) | (clamped_us << 4) |
++           (static_cast<uint64_t>(legacy_priority) & 0xFULL);
++  }
++
++  uint64_t sort_key = PackSortKey(TimeTicks::Max(), 7);
++  TimeTicks effective_deadline = TimeTicks::Max();
++  uint8_t legacy_priority = 7;
++  TaskOrder task_order =
++      TaskOrder::CreateForTesting(EnqueueOrder::none(), TimeTicks(), 0);
++
++  // Computes the approaching-deadline threshold duration in microseconds from
++  // `policy.slack_budget` and `policy.approaching_threshold_ratio`.
++  static constexpr int64_t ComputeApproachingThresholdUs(
++      const DeadlinePolicy& policy) {
++    const double ratio =
++        std::clamp(policy.approaching_threshold_ratio, 0.0, 1.0);
++    return static_cast<int64_t>(
++        static_cast<double>(policy.slack_budget.InMicroseconds()) * ratio);
++  }
++
++  // Cold path: Only invoked when `now >= approaching_threshold_time` (the final
++  // `approaching_threshold_ratio` of a task's slack window) or when a task is
++  // already overdue.
++  static TimeTicks ComputeApproachingEffectiveDeadline(
++      TimeTicks base_deadline,
++      TimeTicks now,
++      const DeadlinePolicy& policy) {
++    const TimeDelta remaining = base_deadline - now;
++    if (remaining <= TimeDelta()) {
++      return base_deadline;
++    }
++
++    const int64_t threshold_us = ComputeApproachingThresholdUs(policy);
++    if (threshold_us <= 0) {
++      return base_deadline;
++    }
++
++    // Integer interpolation of `ratio = remaining / threshold` in [0, 256]:
++    const int64_t rem_us = remaining.InMicroseconds();
++    const int64_t ratio_256 = (rem_us << 8) / threshold_us;
++    const TimeDelta est_duration =
++        std::max(Microseconds(500), policy.estimated_task_duration);
++    const TimeDelta promoted_remaining = std::min(
++        remaining,
++        Microseconds((est_duration.InMicroseconds() * ratio_256) >> 8));
++    TimeTicks promoted_deadline = now + promoted_remaining;
++
++    // Frame-Budget Admission Guard:
++    // Prevent contracted normal/low queues from preempting newly arriving
++    // BeginMainFrame or Input tasks unless this is a lightweight background
++    // task (nominal_deadline >= 100ms, est <= 2ms) escaping starvation.
++    if (policy.admission_guard_floor.is_positive() &&
++        policy.nominal_deadline >= Microseconds(12000) &&
++        policy.slack_budget < policy.nominal_deadline) {
++      const bool is_lightweight_starving_background =
++          (policy.nominal_deadline >= Milliseconds(100)) &&
++          (policy.estimated_task_duration <= Milliseconds(2));
++      if (!is_lightweight_starving_background) {
++        const TimeTicks guard_floor = now + policy.admission_guard_floor;
++        if (promoted_deadline < guard_floor) {
++          promoted_deadline = std::min(base_deadline, guard_floor);
++        }
++      }
++    }
++    return promoted_deadline;
++  }
++
++  // Canonical helper for computing a task's effective deadline at `now`.
++  static TimeTicks ComputeEffectiveDeadline(
++      TimeTicks queue_or_ready_time,
++      TimeTicks explicit_deadline,
++      TimeTicks deferred_until,
++      TimeTicks now,
++      const DeadlinePolicy& policy) {
++    // 1. Determine base deadline: explicit deadline if provided, otherwise
++    //    arrival/ready timestamp + queue's current adaptive slack_budget.
++    const TimeDelta effective_slack = policy.slack_budget;
++
++    TimeTicks base_deadline = !explicit_deadline.is_null()
++                                  ? explicit_deadline
++                                  : (queue_or_ready_time + effective_slack);
++
++    // 2. Dynamic Approaching-Long-Deadline Promotion:
++    const TimeDelta threshold =
++        Microseconds(ComputeApproachingThresholdUs(policy));
++    if (!now.is_null() && threshold.is_positive() &&
++        now >= (base_deadline - threshold)) [[unlikely]] {
++      base_deadline =
++          ComputeApproachingEffectiveDeadline(base_deadline, now, policy);
++    }
++
++    // 3. Apply early-completion deferral if active (`deferred_until > now`).
++    if (!deferred_until.is_null() && !now.is_null() && deferred_until > now)
++        [[unlikely]] {
++      const TimeTicks deferred_deadline = deferred_until + policy.slack_budget;
++      if (deferred_deadline > base_deadline) {
++        base_deadline = deferred_deadline;
++      }
++    }
++
++    return base_deadline;
++  }
++
++  bool operator<(const EffectiveDeadlineOrder& other) const {
++    if (sort_key != other.sort_key) [[likely]] {
++      return sort_key < other.sort_key;
++    }
++    return task_order < other.task_order;
++  }
++
++  bool operator>(const EffectiveDeadlineOrder& other) const {
++    return other < *this;
++  }
++
++  bool operator<=(const EffectiveDeadlineOrder& other) const {
++    return !(other < *this);
++  }
++
++  bool operator>=(const EffectiveDeadlineOrder& other) const {
++    return !(*this < other);
++  }
++
++  bool operator==(const EffectiveDeadlineOrder& other) const = default;
++};
++
++}  // namespace sequence_manager
++}  // namespace base
++
++#endif  // BASE_TASK_SEQUENCE_MANAGER_DEADLINE_POLICY_H_
+diff --git a/base/task/sequence_manager/deadline_scheduler_unittest.cc b/base/task/sequence_manager/deadline_scheduler_unittest.cc
+new file mode 100644
+index 0000000000..ec601d755d
+--- /dev/null
++++ b/base/task/sequence_manager/deadline_scheduler_unittest.cc
+@@ -0,0 +1,172 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/task/sequence_manager/deadline_policy.h"
++
++#include <vector>
++
++#include "base/message_loop/message_pump_default.h"
++#include "base/run_loop.h"
++#include "base/synchronization/waitable_event.h"
++#include "base/task/sequence_manager/sequence_manager.h"
++#include "base/task/sequence_manager/task_queue.h"
++#include "base/test/task_environment.h"
++#include "base/time/time.h"
++#include "build/build_config.h"
++#include "testing/gtest/include/gtest/gtest.h"
++
++#if BUILDFLAG(IS_WIN)
++#include "base/task/sequence_manager/rtwq_win_bridge.h"
++#endif
++
++namespace base::sequence_manager {
++namespace {
++
++TEST(DeadlinePolicyTest, SchedulingModeHelpers) {
++  EXPECT_FALSE(IsAdaptiveDeadlineMode(SchedulingMode::kLegacyPriority));
++  EXPECT_TRUE(IsAdaptiveDeadlineMode(SchedulingMode::kAdaptiveDeadline));
++  EXPECT_TRUE(IsAdaptiveDeadlineMode(SchedulingMode::kAdaptiveDeadlineRtwq));
++}
++
++TEST(DeadlinePolicyTest, CustomPolicyAndApproachingThresholdRatio) {
++  DeadlinePolicy pure_edf = DeadlinePolicy::Custom(
++      Milliseconds(40), Milliseconds(20), Milliseconds(80), 7, true,
++      TimeDelta());
++  pure_edf.approaching_threshold_ratio = 0.5;
++  EXPECT_EQ(EffectiveDeadlineOrder::ComputeApproachingThresholdUs(pure_edf),
++            20000);
++
++  const TimeTicks base_now = TimeTicks() + Seconds(100);
++  const TimeTicks base_deadline = base_now + Milliseconds(40);
++  // At 10ms remaining (inside 50% = 20ms threshold) with admission_guard_floor=0,
++  // pure EDF promotes without clamping to 17ms.
++  const TimeTicks at_30ms = base_now + Milliseconds(30);
++  const TimeTicks promoted =
++      EffectiveDeadlineOrder::ComputeApproachingEffectiveDeadline(
++          base_deadline, at_30ms, pure_edf);
++  EXPECT_LT(promoted, at_30ms + Milliseconds(17));
++
++  // With a 17ms admission_guard_floor and contracted slack_budget < nominal,
++  // promotion is clamped to at least now + 17ms (capped by base_deadline).
++  DeadlinePolicy guarded = pure_edf;
++  guarded.admission_guard_floor = Milliseconds(17);
++  guarded.slack_budget = Milliseconds(30);
++  const TimeTicks guarded_promoted =
++      EffectiveDeadlineOrder::ComputeApproachingEffectiveDeadline(
++          base_deadline, at_30ms, guarded);
++  EXPECT_EQ(guarded_promoted, base_deadline);
++}
++
++TEST(DeadlinePolicyTest, BackgroundFenceBit62) {
++  const TimeTicks t = TimeTicks() + Seconds(10);
++  const uint64_t fg_key = EffectiveDeadlineOrder::PackSortKey(t + Milliseconds(50), 7);
++  const uint64_t bg_key = EffectiveDeadlineOrder::PackSortKey(t + Milliseconds(1), 8);
++  EXPECT_LT(fg_key, bg_key);
++}
++
++TEST(SequenceManagerDeadlineTest, ModeSwitchingAndEdfOrdering) {
++  auto pump = std::make_unique<MessagePumpDefault>();
++  auto sm = CreateSequenceManagerOnCurrentThreadWithPump(
++      std::move(pump),
++      SequenceManager::Settings::Builder()
++          .SetMessagePumpType(MessagePumpType::DEFAULT)
++          .SetAddQueueTimeToTasks(true)
++          .SetPrioritySettings(SequenceManager::PrioritySettings(3, 1))
++          .Build());
++
++  auto high_q = sm->CreateTaskQueue(TaskQueue::Spec(QueueName::TEST_TQ));
++  auto low_q = sm->CreateTaskQueue(TaskQueue::Spec(QueueName::TEST2_TQ));
++  high_q->SetQueuePriority(0);
++  low_q->SetQueuePriority(2);
++  sm->SetDefaultTaskRunner(high_q->task_runner(), 0);
++
++  sm->SetSchedulingMode(SchedulingMode::kAdaptiveDeadline);
++  EXPECT_EQ(sm->GetSchedulingMode(), SchedulingMode::kAdaptiveDeadline);
++
++  DeadlinePolicy high_policy = DeadlinePolicy::Custom(
++      Milliseconds(50), Milliseconds(25), Milliseconds(100), 0, false);
++  DeadlinePolicy low_policy = DeadlinePolicy::Custom(
++      Milliseconds(10), Milliseconds(5), Milliseconds(20), 2, false);
++  high_q->SetDeadlinePolicy(high_policy);
++  low_q->SetDeadlinePolicy(low_policy);
++
++  std::vector<int> order;
++  RunLoop run_loop;
++  high_q->task_runner()->PostTask(
++      FROM_HERE, BindOnce([](std::vector<int>* out) { out->push_back(1); },
++                          Unretained(&order)));
++  low_q->task_runner()->PostTask(
++      FROM_HERE, BindOnce([](std::vector<int>* out) { out->push_back(2); },
++                          Unretained(&order)));
++  high_q->task_runner()->PostTask(FROM_HERE, run_loop.QuitClosure());
++  run_loop.Run();
++
++  ASSERT_EQ(order.size(), 2u);
++  EXPECT_EQ(order[0], 2);
++  EXPECT_EQ(order[1], 1);
++}
++
++#if BUILDFLAG(IS_WIN)
++TEST(RtwqWinBridgeTest, InitializeAndStatus) {
++  RtwqWinBridge bridge;
++  RtwqBridgeConfig config;
++  config.mmcss_class = "Pro Audio";
++  ASSERT_TRUE(bridge.Initialize(config));
++  const RtwqBridgeStatus status = bridge.GetStatus();
++  EXPECT_TRUE(status.rtwq_available);
++  EXPECT_TRUE(status.initialized);
++  EXPECT_NE(status.work_queue_id, 0u);
++  EXPECT_EQ(status.last_init_hr, 0);
++  EXPECT_TRUE(status.using_high_res_timer);
++  bridge.Shutdown();
++  EXPECT_FALSE(bridge.is_initialized());
++}
++
++TEST(RtwqWinBridgeTest, HighResDelayedWakeupPrecision) {
++  RtwqWinBridge bridge;
++  RtwqBridgeConfig config;
++  config.mmcss_class = "Pro Audio";
++  ASSERT_TRUE(bridge.Initialize(config));
++
++  const int kDelaysMs[] = {3, 6, 12};
++  for (int delay_ms : kDelaysMs) {
++    WaitableEvent event(WaitableEvent::ResetPolicy::AUTOMATIC,
++                        WaitableEvent::InitialState::NOT_SIGNALED);
++    const TimeTicks start = TimeTicks::Now();
++    const TimeTicks target = start + Milliseconds(delay_ms);
++    ASSERT_TRUE(bridge.ArmDelayedWakeup(target, start, &event));
++    event.Wait();
++    const TimeDelta elapsed = TimeTicks::Now() - start;
++    bridge.CancelDelayedWakeup();
++    EXPECT_GE(elapsed, Milliseconds(delay_ms) - Microseconds(500));
++    // Verify sub-15.6ms timer tick wakeup accuracy.
++    EXPECT_LT(elapsed, Milliseconds(delay_ms + 8));
++  }
++  EXPECT_GE(bridge.GetStatus().timer_wakeups, 3u);
++  bridge.Shutdown();
++}
++
++TEST(RtwqWinBridgeTest, ForegroundBackgroundToggleAndLifecycleStress) {
++  for (int i = 0; i < 5; ++i) {
++    RtwqWinBridge bridge;
++    RtwqBridgeConfig config;
++    config.mmcss_class = "Audio";
++    ASSERT_TRUE(bridge.Initialize(config));
++    bridge.SetForeground(false);
++    EXPECT_FALSE(bridge.is_mmcss_active());
++    bridge.SetForeground(true);
++
++    WaitableEvent event(WaitableEvent::ResetPolicy::AUTOMATIC,
++                        WaitableEvent::InitialState::NOT_SIGNALED);
++    const TimeTicks now = TimeTicks::Now();
++    ASSERT_TRUE(bridge.ArmDelayedWakeup(now + Milliseconds(4), now, &event));
++    event.Wait();
++    bridge.CancelDelayedWakeup();
++    bridge.Shutdown();
++  }
++}
++#endif  // BUILDFLAG(IS_WIN)
++
++}  // namespace
++}  // namespace base::sequence_manager
+diff --git a/base/task/sequence_manager/rtwq_win_bridge.cc b/base/task/sequence_manager/rtwq_win_bridge.cc
+new file mode 100644
+index 0000000000..fd6082a320
+--- /dev/null
++++ b/base/task/sequence_manager/rtwq_win_bridge.cc
+@@ -0,0 +1,835 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/task/sequence_manager/rtwq_win_bridge.h"
++
++#include <windows.h>
++#include <unknwn.h>
++
++#include <avrt.h>
++#include <rtworkq.h>
++
++#include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "base/compiler_specific.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/raw_ptr_exclusion.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/synchronization/waitable_event.h"
++
++#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
++#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
++#endif
++
++namespace base::sequence_manager {
++namespace {
++
++constexpr int64_t kMinDeadlineHns = 1000;       // 100 us
++constexpr int64_t kMaxDeadlineHns = 100000000;  // 10 s
++
++using PfnRtwqStartup = HRESULT(STDAPICALLTYPE*)();
++using PfnRtwqShutdown = HRESULT(STDAPICALLTYPE*)();
++using PfnRtwqLockSharedWorkQueue = HRESULT(STDAPICALLTYPE*)(PCWSTR,
++                                                            LONG,
++                                                            DWORD*,
++                                                            DWORD*);
++using PfnRtwqAllocateWorkQueue = HRESULT(STDAPICALLTYPE*)(RTWQ_WORKQUEUE_TYPE,
++                                                          DWORD*);
++using PfnRtwqUnlockWorkQueue = HRESULT(STDAPICALLTYPE*)(DWORD);
++using PfnRtwqCreateAsyncResult = HRESULT(STDAPICALLTYPE*)(IUnknown*,
++                                                          IRtwqAsyncCallback*,
++                                                          IUnknown*,
++                                                          IRtwqAsyncResult**);
++using PfnRtwqPutWaitingWorkItem = HRESULT(STDAPICALLTYPE*)(HANDLE,
++                                                           LONG,
++                                                           IRtwqAsyncResult*,
++                                                           RTWQWORKITEM_KEY*);
++using PfnRtwqScheduleWorkItem = HRESULT(STDAPICALLTYPE*)(IRtwqAsyncResult*,
++                                                         INT64,
++                                                         RTWQWORKITEM_KEY*);
++using PfnRtwqCancelWorkItem = HRESULT(STDAPICALLTYPE*)(RTWQWORKITEM_KEY);
++using PfnRtwqSetDeadline2 =
++    HRESULT(STDAPICALLTYPE*)(DWORD, LONGLONG, LONGLONG, HANDLE*);
++using PfnRtwqCancelDeadline = HRESULT(STDAPICALLTYPE*)(HANDLE);
++using PfnRtwqBeginRegisterWorkQueueWithMMCSS =
++    HRESULT(STDAPICALLTYPE*)(DWORD,
++                             PCWSTR,
++                             DWORD,
++                             LONG,
++                             IRtwqAsyncCallback*,
++                             IUnknown*);
++using PfnRtwqEndRegisterWorkQueueWithMMCSS =
++    HRESULT(STDAPICALLTYPE*)(IRtwqAsyncResult*, DWORD*);
++using PfnRtwqBeginUnregisterWorkQueueWithMMCSS =
++    HRESULT(STDAPICALLTYPE*)(DWORD, IRtwqAsyncCallback*, IUnknown*);
++
++using PfnAvSetMmThreadCharacteristicsW = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
++using PfnAvRevertMmThreadCharacteristics = BOOL(WINAPI*)(HANDLE);
++using PfnAvSetMmThreadPriority = BOOL(WINAPI*)(HANDLE, AVRT_PRIORITY);
++
++LONGLONG QueryNowHns() {
++  static const LARGE_INTEGER freq = []() {
++    LARGE_INTEGER f{};
++    QueryPerformanceFrequency(&f);
++    return f;
++  }();
++  if (freq.QuadPart <= 0) {
++    return 0;
++  }
++  LARGE_INTEGER now{};
++  QueryPerformanceCounter(&now);
++  const int64_t secs = now.QuadPart / freq.QuadPart;
++  const int64_t rem = now.QuadPart % freq.QuadPart;
++  return secs * 10000000LL + (rem * 10000000LL) / freq.QuadPart;
++}
++
++void QueryPCoreTopology(std::vector<ULONG>* out_cpu_set_ids,
++                        std::vector<PROCESSOR_NUMBER>* out_procs) {
++  out_cpu_set_ids->clear();
++  out_procs->clear();
++  DWORD len = 0;
++  GetSystemCpuSetInformation(nullptr, 0, &len, GetCurrentProcess(), 0);
++  if (len == 0) {
++    return;
++  }
++  std::vector<uint8_t> buf(len);
++  if (!GetSystemCpuSetInformation(
++          reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.data()), len, &len,
++          GetCurrentProcess(), 0)) {
++    return;
++  }
++  uint8_t max_eff = 0;
++  DWORD offset = 0;
++  while (offset + sizeof(DWORD) * 2 <= len) {
++    const auto* rec = UNSAFE_TODO(
++        reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() +
++                                                            offset));
++    if (rec->Size == 0) {
++      break;
++    }
++    if (rec->Type == CpuSetInformation &&
++        rec->CpuSet.EfficiencyClass > max_eff) {
++      max_eff = rec->CpuSet.EfficiencyClass;
++    }
++    offset += rec->Size;
++  }
++  offset = 0;
++  while (offset + sizeof(DWORD) * 2 <= len) {
++    const auto* rec = UNSAFE_TODO(
++        reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() +
++                                                            offset));
++    if (rec->Size == 0) {
++      break;
++    }
++    if (rec->Type == CpuSetInformation &&
++        rec->CpuSet.EfficiencyClass == max_eff) {
++      out_cpu_set_ids->push_back(rec->CpuSet.Id);
++      PROCESSOR_NUMBER pn{};
++      pn.Group = rec->CpuSet.Group;
++      pn.Number = rec->CpuSet.LogicalProcessorIndex;
++      pn.Reserved = 0;
++      out_procs->push_back(pn);
++    }
++    offset += rec->Size;
++  }
++  // Deprioritize CPU 0 where Windows routes most USB/GPU DPC/ISR activity.
++  std::stable_partition(out_procs->begin(), out_procs->end(),
++                        [](const PROCESSOR_NUMBER& p) {
++                          return !(p.Group == 0 && p.Number == 0);
++                        });
++}
++
++class TimerWakeCallback final : public IRtwqAsyncCallback {
++ public:
++  using InvokeFn = void (*)(void* context, IRtwqAsyncResult* result);
++
++  TimerWakeCallback(DWORD queue_id, InvokeFn fn, void* context)
++      : queue_id_(queue_id), fn_(fn), context_(context) {}
++
++  // IUnknown:
++  STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
++    if (!ppv) {
++      return E_POINTER;
++    }
++    if (riid == __uuidof(IUnknown) || riid == __uuidof(IRtwqAsyncCallback)) {
++      *ppv = static_cast<IRtwqAsyncCallback*>(this);
++      AddRef();
++      return S_OK;
++    }
++    *ppv = nullptr;
++    return E_NOINTERFACE;
++  }
++
++  STDMETHODIMP_(ULONG) AddRef() override {
++    return ref_count_.fetch_add(1, std::memory_order_relaxed) + 1;
++  }
++
++  STDMETHODIMP_(ULONG) Release() override {
++    const ULONG count =
++        ref_count_.fetch_sub(1, std::memory_order_acq_rel) - 1;
++    if (count == 0) {
++      delete this;
++    }
++    return count;
++  }
++
++  // IRtwqAsyncCallback:
++  STDMETHODIMP GetParameters(DWORD* pdwFlags,
++                             DWORD* pdwQueue) noexcept override {
++    if (!pdwFlags || !pdwQueue) {
++      return E_POINTER;
++    }
++    *pdwFlags = 0;
++    *pdwQueue = queue_id_;
++    return S_OK;
++  }
++
++  STDMETHODIMP Invoke(IRtwqAsyncResult* pAsyncResult) noexcept override {
++    InvokeFn fn = nullptr;
++    void* ctx = nullptr;
++    {
++      std::lock_guard<std::mutex> lock(cb_mutex_);
++      fn = fn_;
++      ctx = context_;
++    }
++    if (fn) {
++      fn(ctx, pAsyncResult);
++    }
++    return S_OK;
++  }
++
++  void Detach() {
++    std::lock_guard<std::mutex> lock(cb_mutex_);
++    fn_ = nullptr;
++    context_ = nullptr;
++  }
++
++ private:
++  ~TimerWakeCallback() = default;
++
++  std::atomic<ULONG> ref_count_{1};
++  DWORD queue_id_ = 0;
++  std::mutex cb_mutex_;
++  InvokeFn fn_ = nullptr;
++  RAW_PTR_EXCLUSION void* context_ = nullptr;
++};
++
++struct MmcssRegSyncContext {
++  RAW_PTR_EXCLUSION HANDLE done_event = nullptr;
++  HRESULT end_hr = E_FAIL;
++  DWORD task_id = 0;
++  PfnRtwqEndRegisterWorkQueueWithMMCSS end_fn = nullptr;
++};
++
++void OnMmcssRegComplete(void* ctx, IRtwqAsyncResult* res) {
++  auto* reg = static_cast<MmcssRegSyncContext*>(ctx);
++  if (reg && res && reg->end_fn) {
++    reg->end_hr = reg->end_fn(res, &reg->task_id);
++  }
++  if (reg && reg->done_event) {
++    SetEvent(reg->done_event);
++  }
++}
++
++void OnMmcssUnregComplete(void* ctx, IRtwqAsyncResult*) {
++  HANDLE done_event = static_cast<HANDLE>(ctx);
++  if (done_event) {
++    SetEvent(done_event);
++  }
++}
++
++}  // namespace
++
++struct RtwqWinBridge::Impl {
++  RtwqBridgeConfig config;
++  std::wstring wide_mmcss_class;
++
++  RAW_PTR_EXCLUSION HMODULE rtwq_dll = nullptr;
++  RAW_PTR_EXCLUSION HMODULE avrt_dll = nullptr;
++
++  PfnRtwqStartup pRtwqStartup = nullptr;
++  PfnRtwqShutdown pRtwqShutdown = nullptr;
++  PfnRtwqLockSharedWorkQueue pRtwqLockSharedWorkQueue = nullptr;
++  PfnRtwqAllocateWorkQueue pRtwqAllocateWorkQueue = nullptr;
++  PfnRtwqUnlockWorkQueue pRtwqUnlockWorkQueue = nullptr;
++  PfnRtwqCreateAsyncResult pRtwqCreateAsyncResult = nullptr;
++  PfnRtwqPutWaitingWorkItem pRtwqPutWaitingWorkItem = nullptr;
++  PfnRtwqScheduleWorkItem pRtwqScheduleWorkItem = nullptr;
++  PfnRtwqCancelWorkItem pRtwqCancelWorkItem = nullptr;
++  PfnRtwqSetDeadline2 pRtwqSetDeadline2 = nullptr;
++  PfnRtwqCancelDeadline pRtwqCancelDeadline = nullptr;
++  PfnRtwqBeginRegisterWorkQueueWithMMCSS pRtwqBeginRegisterWorkQueueWithMMCSS =
++      nullptr;
++  PfnRtwqEndRegisterWorkQueueWithMMCSS pRtwqEndRegisterWorkQueueWithMMCSS =
++      nullptr;
++  PfnRtwqBeginUnregisterWorkQueueWithMMCSS
++      pRtwqBeginUnregisterWorkQueueWithMMCSS = nullptr;
++
++  PfnAvSetMmThreadCharacteristicsW pAvSetMmThreadCharacteristicsW = nullptr;
++  PfnAvRevertMmThreadCharacteristics pAvRevertMmThreadCharacteristics = nullptr;
++  PfnAvSetMmThreadPriority pAvSetMmThreadPriority = nullptr;
++
++  mutable std::mutex mutex;
++  std::condition_variable drain_cv;
++
++  bool initialized = false;
++  bool rtwq_started = false;
++  std::atomic<bool> stopping{false};
++  bool is_foreground = true;
++
++  DWORD work_queue_id = 0;
++  bool work_queue_locked = false;
++  bool mmcss_registered_private = false;
++
++  // Thread-level MMCSS handle on CrRendererMain:
++  RAW_PTR_EXCLUSION HANDLE mmcss_thread_handle = nullptr;
++  DWORD mmcss_task_id = 0;
++  std::atomic<bool> mmcss_active{false};
++  uint32_t last_mmcss_error = 0;
++
++  // Hybrid P-core CpuSet state:
++  std::vector<ULONG> p_core_cpu_set_ids;
++  std::vector<PROCESSOR_NUMBER> p_core_procs;
++  bool p_core_pinned = false;
++
++  // Delayed timer & idle-only deadline hint state:
++  RAW_PTR_EXCLUSION HANDLE h_timer = nullptr;
++  bool using_high_res_timer = false;
++  RAW_PTR_EXCLUSION TimerWakeCallback* timer_cb = nullptr;
++  RAW_PTR_EXCLUSION IRtwqAsyncResult* timer_result = nullptr;
++  raw_ptr<WaitableEvent> active_wake_event = nullptr;
++  RTWQWORKITEM_KEY timer_key = 0;
++  bool timer_armed = false;
++  bool timer_callback_running = false;
++  RAW_PTR_EXCLUSION HANDLE idle_deadline_handle = nullptr;
++
++  std::atomic<uint8_t> deadline_api_mode{0};
++  int32_t last_init_hr = 0;
++  std::atomic<int32_t> last_deadline_hr{0};
++  std::atomic<uint64_t> timer_wakeups{0};
++  std::atomic<uint64_t> deadline_updates{0};
++  std::atomic<uint64_t> deadline_cancels{0};
++
++  ~Impl() { Shutdown(); }
++
++  static void OnTimerInvokeThunk(void* ctx, IRtwqAsyncResult*) {
++    static_cast<Impl*>(ctx)->OnTimerInvoke();
++  }
++
++  bool LoadApis() {
++    rtwq_dll = ::LoadLibraryW(L"RTWorkQ.dll");
++    if (rtwq_dll) {
++      pRtwqStartup = reinterpret_cast<PfnRtwqStartup>(
++          ::GetProcAddress(rtwq_dll, "RtwqStartup"));
++      pRtwqShutdown = reinterpret_cast<PfnRtwqShutdown>(
++          ::GetProcAddress(rtwq_dll, "RtwqShutdown"));
++      pRtwqLockSharedWorkQueue = reinterpret_cast<PfnRtwqLockSharedWorkQueue>(
++          ::GetProcAddress(rtwq_dll, "RtwqLockSharedWorkQueue"));
++      pRtwqAllocateWorkQueue = reinterpret_cast<PfnRtwqAllocateWorkQueue>(
++          ::GetProcAddress(rtwq_dll, "RtwqAllocateWorkQueue"));
++      pRtwqUnlockWorkQueue = reinterpret_cast<PfnRtwqUnlockWorkQueue>(
++          ::GetProcAddress(rtwq_dll, "RtwqUnlockWorkQueue"));
++      pRtwqCreateAsyncResult = reinterpret_cast<PfnRtwqCreateAsyncResult>(
++          ::GetProcAddress(rtwq_dll, "RtwqCreateAsyncResult"));
++      pRtwqPutWaitingWorkItem = reinterpret_cast<PfnRtwqPutWaitingWorkItem>(
++          ::GetProcAddress(rtwq_dll, "RtwqPutWaitingWorkItem"));
++      pRtwqScheduleWorkItem = reinterpret_cast<PfnRtwqScheduleWorkItem>(
++          ::GetProcAddress(rtwq_dll, "RtwqScheduleWorkItem"));
++      pRtwqCancelWorkItem = reinterpret_cast<PfnRtwqCancelWorkItem>(
++          ::GetProcAddress(rtwq_dll, "RtwqCancelWorkItem"));
++      pRtwqSetDeadline2 = reinterpret_cast<PfnRtwqSetDeadline2>(
++          ::GetProcAddress(rtwq_dll, "RtwqSetDeadline2"));
++      pRtwqCancelDeadline = reinterpret_cast<PfnRtwqCancelDeadline>(
++          ::GetProcAddress(rtwq_dll, "RtwqCancelDeadline"));
++      pRtwqBeginRegisterWorkQueueWithMMCSS =
++          reinterpret_cast<PfnRtwqBeginRegisterWorkQueueWithMMCSS>(
++              ::GetProcAddress(rtwq_dll,
++                               "RtwqBeginRegisterWorkQueueWithMMCSS"));
++      pRtwqEndRegisterWorkQueueWithMMCSS =
++          reinterpret_cast<PfnRtwqEndRegisterWorkQueueWithMMCSS>(
++              ::GetProcAddress(rtwq_dll, "RtwqEndRegisterWorkQueueWithMMCSS"));
++      pRtwqBeginUnregisterWorkQueueWithMMCSS =
++          reinterpret_cast<PfnRtwqBeginUnregisterWorkQueueWithMMCSS>(
++              ::GetProcAddress(rtwq_dll,
++                               "RtwqBeginUnregisterWorkQueueWithMMCSS"));
++    }
++
++    avrt_dll = ::LoadLibraryW(L"Avrt.dll");
++    if (avrt_dll) {
++      pAvSetMmThreadCharacteristicsW =
++          reinterpret_cast<PfnAvSetMmThreadCharacteristicsW>(
++              ::GetProcAddress(avrt_dll, "AvSetMmThreadCharacteristicsW"));
++      pAvRevertMmThreadCharacteristics =
++          reinterpret_cast<PfnAvRevertMmThreadCharacteristics>(
++              ::GetProcAddress(avrt_dll, "AvRevertMmThreadCharacteristics"));
++      pAvSetMmThreadPriority = reinterpret_cast<PfnAvSetMmThreadPriority>(
++          ::GetProcAddress(avrt_dll, "AvSetMmThreadPriority"));
++    }
++
++    return pRtwqStartup && pRtwqShutdown && pRtwqLockSharedWorkQueue &&
++           pRtwqUnlockWorkQueue && pRtwqCreateAsyncResult &&
++           pRtwqCancelWorkItem;
++  }
++
++  bool Initialize(const RtwqBridgeConfig& cfg) {
++    {
++      std::lock_guard<std::mutex> lock(mutex);
++      if (initialized) {
++        return true;
++      }
++      config = cfg;
++      if (base::EqualsCaseInsensitiveASCII(config.mmcss_class, "none")) {
++        wide_mmcss_class.clear();
++      } else {
++        wide_mmcss_class = base::UTF8ToWide(config.mmcss_class);
++      }
++      stopping.store(false, std::memory_order_release);
++    }
++
++    if (!LoadApis()) {
++      last_init_hr = HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
++      return false;
++    }
++
++    HRESULT hr = pRtwqStartup();
++    last_init_hr = hr;
++    if (FAILED(hr)) {
++      return false;
++    }
++    rtwq_started = true;
++
++    const bool want_mmcss = !wide_mmcss_class.empty();
++    if (!config.use_private_work_queue || !pRtwqAllocateWorkQueue) {
++      DWORD task_id = 0;
++      DWORD* task_id_ptr = want_mmcss ? &task_id : nullptr;
++      LONG base_prio =
++          want_mmcss ? static_cast<LONG>(config.mmcss_base_priority) : 0;
++      hr = pRtwqLockSharedWorkQueue(
++          want_mmcss ? wide_mmcss_class.c_str() : L"", base_prio, task_id_ptr,
++          &work_queue_id);
++      last_init_hr = hr;
++      if (FAILED(hr)) {
++        Shutdown();
++        return false;
++      }
++      work_queue_locked = true;
++      if (want_mmcss && task_id != 0) {
++        mmcss_task_id = task_id;
++      }
++    } else {
++      hr = pRtwqAllocateWorkQueue(RTWQ_STANDARD_WORKQUEUE, &work_queue_id);
++      last_init_hr = hr;
++      if (FAILED(hr)) {
++        Shutdown();
++        return false;
++      }
++      work_queue_locked = true;
++      if (want_mmcss && pRtwqBeginRegisterWorkQueueWithMMCSS &&
++          pRtwqEndRegisterWorkQueueWithMMCSS) {
++        MmcssRegSyncContext reg_ctx;
++        reg_ctx.done_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        reg_ctx.end_fn = pRtwqEndRegisterWorkQueueWithMMCSS;
++        auto* done_cb = new TimerWakeCallback(RTWQ_STANDARD_WORKQUEUE,
++                                              &OnMmcssRegComplete, &reg_ctx);
++        hr = pRtwqBeginRegisterWorkQueueWithMMCSS(
++            work_queue_id, wide_mmcss_class.c_str(), 0,
++            static_cast<LONG>(config.mmcss_base_priority), done_cb, nullptr);
++        if (SUCCEEDED(hr) && reg_ctx.done_event) {
++          ::WaitForSingleObject(reg_ctx.done_event, 2000);
++          if (SUCCEEDED(reg_ctx.end_hr)) {
++            mmcss_task_id = reg_ctx.task_id;
++            mmcss_registered_private = true;
++          }
++        }
++        if (reg_ctx.done_event) {
++          ::CloseHandle(reg_ctx.done_event);
++        }
++        done_cb->Release();
++      }
++    }
++
++    QueryPCoreTopology(&p_core_cpu_set_ids, &p_core_procs);
++
++    if (config.use_high_res_timer) {
++      h_timer = ::CreateWaitableTimerExW(
++          nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++          TIMER_ALL_ACCESS);
++      if (h_timer) {
++        using_high_res_timer = true;
++      } else {
++        h_timer = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
++        using_high_res_timer = false;
++      }
++    }
++
++    timer_cb = new TimerWakeCallback(work_queue_id, &OnTimerInvokeThunk, this);
++    hr = pRtwqCreateAsyncResult(nullptr, timer_cb, nullptr, &timer_result);
++    if (FAILED(hr) || !timer_result) {
++      last_init_hr = FAILED(hr) ? hr : E_FAIL;
++      Shutdown();
++      return false;
++    }
++
++    const bool can_deadline = config.enable_idle_deadline_hints &&
++                              pRtwqSetDeadline2 && pRtwqCancelDeadline;
++    deadline_api_mode.store(can_deadline ? 2 : 0, std::memory_order_release);
++
++    {
++      std::lock_guard<std::mutex> lock(mutex);
++      initialized = true;
++    }
++
++    SetForeground(true);
++    return true;
++  }
++
++  void ApplyThreadForegroundStateLocked(bool foreground) {
++    is_foreground = foreground;
++    if (foreground) {
++      if (!wide_mmcss_class.empty() && !mmcss_thread_handle &&
++          pAvSetMmThreadCharacteristicsW) {
++        DWORD task_idx = mmcss_task_id;
++        HANDLE h =
++            pAvSetMmThreadCharacteristicsW(wide_mmcss_class.c_str(), &task_idx);
++        if (h) {
++          mmcss_thread_handle = h;
++          mmcss_task_id = task_idx;
++          mmcss_active.store(true, std::memory_order_release);
++          last_mmcss_error = ERROR_SUCCESS;
++          if (pAvSetMmThreadPriority) {
++            pAvSetMmThreadPriority(h, AVRT_PRIORITY_NORMAL);
++          }
++        } else {
++          last_mmcss_error = ::GetLastError();
++        }
++      }
++      if (config.prefer_p_cores && !p_core_cpu_set_ids.empty() &&
++          !p_core_pinned) {
++        if (::SetThreadSelectedCpuSets(
++                ::GetCurrentThread(), p_core_cpu_set_ids.data(),
++                static_cast<ULONG>(p_core_cpu_set_ids.size()))) {
++          p_core_pinned = true;
++          if (!p_core_procs.empty()) {
++            PROCESSOR_NUMBER ideal = p_core_procs[0];
++            ::SetThreadIdealProcessorEx(::GetCurrentThread(), &ideal, nullptr);
++          }
++        }
++      }
++    } else {
++      CancelIdleDeadlineLocked();
++      if (mmcss_thread_handle && pAvRevertMmThreadCharacteristics) {
++        pAvRevertMmThreadCharacteristics(mmcss_thread_handle);
++        mmcss_thread_handle = nullptr;
++      }
++      mmcss_active.store(false, std::memory_order_release);
++      if (p_core_pinned) {
++        ::SetThreadSelectedCpuSets(::GetCurrentThread(), nullptr, 0);
++        p_core_pinned = false;
++      }
++    }
++  }
++
++  void SetForeground(bool foreground) {
++    std::lock_guard<std::mutex> lock(mutex);
++    if (!initialized || stopping.load(std::memory_order_acquire)) {
++      return;
++    }
++    ApplyThreadForegroundStateLocked(foreground);
++  }
++
++  void CancelIdleDeadlineLocked() {
++    if (idle_deadline_handle != nullptr) {
++      if (pRtwqCancelDeadline) {
++        pRtwqCancelDeadline(idle_deadline_handle);
++      }
++      idle_deadline_handle = nullptr;
++      deadline_cancels.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++
++  void ArmIdleDeadlineLocked(int64_t delay_us) {
++    if (!config.enable_idle_deadline_hints ||
++        deadline_api_mode.load(std::memory_order_acquire) != 2 ||
++        delay_us < 2000 || !pRtwqSetDeadline2 || !pRtwqCancelDeadline) {
++      CancelIdleDeadlineLocked();
++      return;
++    }
++    CancelIdleDeadlineLocked();
++
++    const LONGLONG now_hns = QueryNowHns();
++    if (now_hns <= 0) {
++      return;
++    }
++    const int64_t delay_hns =
++        std::clamp<int64_t>(delay_us * 10LL, kMinDeadlineHns, kMaxDeadlineHns);
++    const LONGLONG abs_deadline_hns = now_hns + delay_hns;
++    const LONGLONG abs_pre_deadline_hns =
++        now_hns + std::max<int64_t>(0, delay_hns - 10000LL);
++
++    HANDLE req_handle = nullptr;
++    const HRESULT hr = pRtwqSetDeadline2(
++        work_queue_id, abs_deadline_hns, abs_pre_deadline_hns, &req_handle);
++    last_deadline_hr.store(hr, std::memory_order_release);
++    if (FAILED(hr) || req_handle == nullptr) {
++      deadline_api_mode.store(0, std::memory_order_release);
++      return;
++    }
++    idle_deadline_handle = req_handle;
++    deadline_updates.fetch_add(1, std::memory_order_relaxed);
++  }
++
++  bool ArmDelayedWakeup(TimeTicks delayed_run_time,
++                        TimeTicks now,
++                        WaitableEvent* wake_event) {
++    if (stopping.load(std::memory_order_acquire) || !wake_event) {
++      return false;
++    }
++    std::lock_guard<std::mutex> lock(mutex);
++    if (!initialized || stopping.load(std::memory_order_acquire) ||
++        !timer_result) {
++      return false;
++    }
++
++    if (timer_armed && timer_key != 0) {
++      pRtwqCancelWorkItem(timer_key);
++      timer_key = 0;
++    }
++    if (h_timer) {
++      ::CancelWaitableTimer(h_timer);
++    }
++    timer_armed = false;
++    active_wake_event = wake_event;
++
++    int64_t delay_us = (delayed_run_time - now).InMicroseconds();
++    if (delay_us < 100) {
++      delay_us = 100;
++    }
++
++    HRESULT hr = E_FAIL;
++    RTWQWORKITEM_KEY key = 0;
++    if (h_timer && pRtwqPutWaitingWorkItem) {
++      LARGE_INTEGER due;
++      due.QuadPart = -(delay_us * 10LL);
++      if (::SetWaitableTimer(h_timer, &due, 0, nullptr, nullptr, FALSE)) {
++        hr = pRtwqPutWaitingWorkItem(h_timer, 1, timer_result, &key);
++      }
++    }
++    if (FAILED(hr) && pRtwqScheduleWorkItem) {
++      const INT64 delay_ms = std::max<INT64>(1, (delay_us + 999) / 1000);
++      hr = pRtwqScheduleWorkItem(timer_result, -delay_ms, &key);
++    }
++    if (FAILED(hr)) {
++      active_wake_event = nullptr;
++      CancelIdleDeadlineLocked();
++      return false;
++    }
++
++    timer_armed = true;
++    timer_key = key;
++    if (is_foreground) {
++      ArmIdleDeadlineLocked(delay_us);
++    }
++    return true;
++  }
++
++  void CancelDelayedWakeup() {
++    std::lock_guard<std::mutex> lock(mutex);
++    CancelIdleDeadlineLocked();
++    if (timer_armed && timer_key != 0 && pRtwqCancelWorkItem) {
++      pRtwqCancelWorkItem(timer_key);
++      timer_key = 0;
++    }
++    if (h_timer) {
++      ::CancelWaitableTimer(h_timer);
++    }
++    timer_armed = false;
++    active_wake_event = nullptr;
++  }
++
++  void OnTimerInvoke() {
++    WaitableEvent* event_to_signal = nullptr;
++    {
++      std::lock_guard<std::mutex> lock(mutex);
++      if (stopping.load(std::memory_order_acquire)) {
++        return;
++      }
++      timer_callback_running = true;
++      timer_armed = false;
++      timer_key = 0;
++      CancelIdleDeadlineLocked();
++      event_to_signal = active_wake_event.get();
++      active_wake_event = nullptr;
++    }
++
++    if (event_to_signal) {
++      timer_wakeups.fetch_add(1, std::memory_order_relaxed);
++      event_to_signal->Signal();
++    }
++
++    {
++      std::lock_guard<std::mutex> lock(mutex);
++      timer_callback_running = false;
++      drain_cv.notify_all();
++    }
++  }
++
++  void Shutdown() {
++    {
++      std::unique_lock<std::mutex> lock(mutex);
++      if (!rtwq_started && !initialized && !timer_result && !timer_cb &&
++          !h_timer && !mmcss_thread_handle) {
++        return;
++      }
++      stopping.store(true, std::memory_order_release);
++      initialized = false;
++      CancelIdleDeadlineLocked();
++      if (timer_armed && timer_key != 0 && pRtwqCancelWorkItem) {
++        pRtwqCancelWorkItem(timer_key);
++        timer_key = 0;
++      }
++      if (h_timer) {
++        ::CancelWaitableTimer(h_timer);
++      }
++      timer_armed = false;
++      active_wake_event = nullptr;
++
++      drain_cv.wait(lock, [this]() { return !timer_callback_running; });
++
++      if (mmcss_thread_handle && pAvRevertMmThreadCharacteristics) {
++        pAvRevertMmThreadCharacteristics(mmcss_thread_handle);
++        mmcss_thread_handle = nullptr;
++      }
++      mmcss_active.store(false, std::memory_order_release);
++      if (p_core_pinned) {
++        ::SetThreadSelectedCpuSets(::GetCurrentThread(), nullptr, 0);
++        p_core_pinned = false;
++      }
++    }
++
++    if (mmcss_registered_private && work_queue_locked &&
++        pRtwqBeginUnregisterWorkQueueWithMMCSS) {
++      HANDLE done_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
++      auto* done_cb = new TimerWakeCallback(
++          RTWQ_STANDARD_WORKQUEUE, &OnMmcssUnregComplete, done_event);
++      HRESULT hr = pRtwqBeginUnregisterWorkQueueWithMMCSS(work_queue_id, done_cb,
++                                                          nullptr);
++      if (SUCCEEDED(hr) && done_event) {
++        ::WaitForSingleObject(done_event, 2000);
++      }
++      if (done_event) {
++        ::CloseHandle(done_event);
++      }
++      done_cb->Release();
++      mmcss_registered_private = false;
++    }
++
++    if (work_queue_locked && work_queue_id != 0 && pRtwqUnlockWorkQueue) {
++      pRtwqUnlockWorkQueue(work_queue_id);
++      work_queue_id = 0;
++      work_queue_locked = false;
++    }
++
++    if (timer_result) {
++      timer_result->Release();
++      timer_result = nullptr;
++    }
++    if (timer_cb) {
++      timer_cb->Detach();
++      timer_cb->Release();
++      timer_cb = nullptr;
++    }
++    if (h_timer) {
++      ::CloseHandle(h_timer);
++      h_timer = nullptr;
++    }
++    using_high_res_timer = false;
++
++    if (rtwq_started && pRtwqShutdown) {
++      pRtwqShutdown();
++      rtwq_started = false;
++    }
++
++    if (avrt_dll) {
++      ::FreeLibrary(avrt_dll);
++      avrt_dll = nullptr;
++    }
++    if (rtwq_dll) {
++      ::FreeLibrary(rtwq_dll);
++      rtwq_dll = nullptr;
++    }
++  }
++
++  RtwqBridgeStatus GetStatus() const {
++    RtwqBridgeStatus s;
++    std::lock_guard<std::mutex> lock(mutex);
++    s.rtwq_available = (rtwq_dll != nullptr);
++    s.avrt_available = (avrt_dll != nullptr);
++    s.initialized = initialized;
++    s.mmcss_active = mmcss_active.load(std::memory_order_acquire);
++    s.p_core_pinned = p_core_pinned;
++    s.using_high_res_timer = using_high_res_timer;
++    s.work_queue_id = static_cast<uint32_t>(work_queue_id);
++    s.mmcss_task_id = static_cast<uint32_t>(mmcss_task_id);
++    s.deadline_api_mode = deadline_api_mode.load(std::memory_order_acquire);
++    s.last_init_hr = static_cast<int32_t>(last_init_hr);
++    s.last_deadline_hr = last_deadline_hr.load(std::memory_order_acquire);
++    s.last_mmcss_error = last_mmcss_error;
++    s.timer_wakeups = timer_wakeups.load(std::memory_order_relaxed);
++    s.deadline_updates = deadline_updates.load(std::memory_order_relaxed);
++    s.deadline_cancels = deadline_cancels.load(std::memory_order_relaxed);
++    return s;
++  }
++};
++
++RtwqWinBridge::RtwqWinBridge() : impl_(std::make_unique<Impl>()) {}
++RtwqWinBridge::~RtwqWinBridge() = default;
++
++bool RtwqWinBridge::Initialize(const RtwqBridgeConfig& config) {
++  return impl_->Initialize(config);
++}
++
++void RtwqWinBridge::Shutdown() {
++  impl_->Shutdown();
++}
++
++void RtwqWinBridge::SetForeground(bool is_foreground) {
++  impl_->SetForeground(is_foreground);
++}
++
++bool RtwqWinBridge::ArmDelayedWakeup(TimeTicks delayed_run_time,
++                                     TimeTicks now,
++                                     WaitableEvent* wake_event) {
++  return impl_->ArmDelayedWakeup(delayed_run_time, now, wake_event);
++}
++
++void RtwqWinBridge::CancelDelayedWakeup() {
++  impl_->CancelDelayedWakeup();
++}
++
++bool RtwqWinBridge::is_initialized() const {
++  std::lock_guard<std::mutex> lock(impl_->mutex);
++  return impl_->initialized;
++}
++
++bool RtwqWinBridge::is_mmcss_active() const {
++  return impl_->mmcss_active.load(std::memory_order_acquire);
++}
++
++bool RtwqWinBridge::is_using_high_res_timer() const {
++  std::lock_guard<std::mutex> lock(impl_->mutex);
++  return impl_->using_high_res_timer;
++}
++
++RtwqBridgeStatus RtwqWinBridge::GetStatus() const {
++  return impl_->GetStatus();
++}
++
++}  // namespace base::sequence_manager
+diff --git a/base/task/sequence_manager/rtwq_win_bridge.h b/base/task/sequence_manager/rtwq_win_bridge.h
+new file mode 100644
+index 0000000000..3eb95865ad
+--- /dev/null
++++ b/base/task/sequence_manager/rtwq_win_bridge.h
+@@ -0,0 +1,111 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BASE_TASK_SEQUENCE_MANAGER_RTWQ_WIN_BRIDGE_H_
++#define BASE_TASK_SEQUENCE_MANAGER_RTWQ_WIN_BRIDGE_H_
++
++#include <cstdint>
++#include <memory>
++#include <string>
++
++#include "base/base_export.h"
++#include "base/time/time.h"
++
++namespace base {
++
++class WaitableEvent;
++
++namespace sequence_manager {
++
++struct BASE_EXPORT RtwqBridgeConfig {
++  // MMCSS task class (e.g., "Pro Audio", "Audio", "Games", or ""/"none").
++  std::string mmcss_class = "Pro Audio";
++  int32_t mmcss_base_priority = 0;
++  bool use_private_work_queue = false;
++  bool prefer_p_cores = true;
++  bool enable_idle_deadline_hints = true;
++  bool use_high_res_timer = true;
++};
++
++struct BASE_EXPORT RtwqBridgeStatus {
++  bool rtwq_available = false;
++  bool avrt_available = false;
++  bool initialized = false;
++  bool mmcss_active = false;
++  bool p_core_pinned = false;
++  bool using_high_res_timer = false;
++  uint32_t work_queue_id = 0;
++  uint32_t mmcss_task_id = 0;
++  // 0 = off/unsupported, 2 = RtwqSetDeadline2.
++  uint8_t deadline_api_mode = 0;
++  int32_t last_init_hr = 0;
++  int32_t last_deadline_hr = 0;
++  uint32_t last_mmcss_error = 0;
++  uint64_t timer_wakeups = 0;
++  uint64_t deadline_updates = 0;
++  uint64_t deadline_cancels = 0;
++};
++
++// Windows-only OS execution bridge for Blink's CrRendererMain thread when
++// running in SchedulingMode::kAdaptiveDeadlineRtwq.
++//
++// Preserves Blink's strict single-thread affinity (all tasks continue executing
++// on CrRendererMain) while bridging Windows RTWQ/MMCSS mechanisms:
++//   1. MMCSS priority registration (AvSetMmThreadCharacteristicsW / RTWQ).
++//   2. Hybrid P-core CpuSet placement while foregrounded.
++//   3. High-resolution waitable timer + RtwqPutWaitingWorkItem wakeup bridge.
++//   4. Idle-only RtwqSetDeadline2 / RtwqCancelDeadline power/scheduling hints.
++//
++// All Windows/COM/RTWQ headers are isolated behind PIMPL in rtwq_win_bridge.cc
++// and loaded dynamically via LoadLibraryW so renderer sandbox restrictions
++// fail safely without crashing.
++class BASE_EXPORT RtwqWinBridge {
++ public:
++  RtwqWinBridge();
++  ~RtwqWinBridge();
++
++  RtwqWinBridge(const RtwqWinBridge&) = delete;
++  RtwqWinBridge& operator=(const RtwqWinBridge&) = delete;
++
++  // Initializes RTWQ, high-res timer, P-core topology, and foreground MMCSS
++  // state. Should be called on the main thread before renderer sandbox token
++  // lowering when possible.
++  bool Initialize(const RtwqBridgeConfig& config);
++
++  // Cleanly cancels timers/deadlines, drains in-flight callbacks, and releases
++  // MMCSS/RTWQ resources. Must be called before the attached MessagePump is
++  // destroyed.
++  void Shutdown();
++
++  // Toggles foreground MMCSS boost and P-core CpuSet placement when a renderer
++  // transitions between foreground and backgrounded states.
++  void SetForeground(bool is_foreground);
++
++  // Arms a high-resolution delayed wakeup to signal |wake_event| at
++  // |delayed_run_time| and optionally sets an idle-only RtwqSetDeadline2 hint.
++  // Returns true if the RTWQ timer was armed (caller may wait indefinitely on
++  // |wake_event| until signaled); false if caller should fall back to
++  // TimedWait().
++  bool ArmDelayedWakeup(TimeTicks delayed_run_time,
++                        TimeTicks now,
++                        WaitableEvent* wake_event);
++
++  // Cancels any pending delayed wakeup timer and idle deadline hint right
++  // after waking up.
++  void CancelDelayedWakeup();
++
++  bool is_initialized() const;
++  bool is_mmcss_active() const;
++  bool is_using_high_res_timer() const;
++  RtwqBridgeStatus GetStatus() const;
++
++ private:
++  struct Impl;
++  std::unique_ptr<Impl> impl_;
++};
++
++}  // namespace sequence_manager
++}  // namespace base
++
++#endif  // BASE_TASK_SEQUENCE_MANAGER_RTWQ_WIN_BRIDGE_H_
+diff --git a/base/task/sequence_manager/sequence_manager.cc b/base/task/sequence_manager/sequence_manager.cc
+index d6e2fcdc83..a8aa575440 100644
+--- a/base/task/sequence_manager/sequence_manager.cc
++++ b/base/task/sequence_manager/sequence_manager.cc
+@@ -163,4 +163,8 @@ SequenceManagerSettings::SequenceManagerSettings(
+     SequenceManager::Settings settings)
+     : settings(std::move(settings)) {}
+ 
++SchedulingMode SequenceManager::GetSchedulingMode() const {
++  return SchedulingMode::kLegacyPriority;
++}
++
+ }  // namespace base::sequence_manager
+diff --git a/base/task/sequence_manager/sequence_manager.h b/base/task/sequence_manager/sequence_manager.h
+index 0c638aa28c..0e5bc9ae7f 100644
+--- a/base/task/sequence_manager/sequence_manager.h
++++ b/base/task/sequence_manager/sequence_manager.h
+@@ -17,6 +17,7 @@
+ #include "base/dcheck_is_on.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/message_loop/message_pump_type.h"
++#include "base/task/sequence_manager/deadline_policy.h"
+ #include "base/task/sequence_manager/task_queue_impl.h"
+ #include "base/task/sequence_manager/task_time_observer.h"
+ #include "base/task/sequenced_task_runner.h"
+@@ -280,6 +281,11 @@ class BASE_EXPORT SequenceManager {
+   // Removes an observer which reports task execution. Can only be called on the
+   // same thread that `this` is running on.
+   virtual void RemoveTaskObserver(TaskObserver* task_observer) = 0;
++
++  // Configures the task selection algorithm between legacy priority-first and
++  // adaptive earliest-deadline-first (EDF).
++  virtual void SetSchedulingMode(SchedulingMode mode) {}
++  virtual SchedulingMode GetSchedulingMode() const;
+ };
+ 
+ class BASE_EXPORT SequenceManager::Settings::Builder {
+diff --git a/base/task/sequence_manager/sequence_manager_impl.cc b/base/task/sequence_manager/sequence_manager_impl.cc
+index 41e2ae19dc..969b07782f 100644
+--- a/base/task/sequence_manager/sequence_manager_impl.cc
++++ b/base/task/sequence_manager/sequence_manager_impl.cc
+@@ -388,12 +388,27 @@ void SequenceManagerImpl::MoveReadyDelayedTasksToWorkQueues(LazyNow* lazy_now) {
+   TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("sequence_manager"),
+                "SequenceManagerImpl::MoveReadyDelayedTasksToWorkQueues");
+ 
++  auto* wake_up_queue = main_thread_only().wake_up_queue.get();
++  auto* non_waking_queue = main_thread_only().non_waking_wake_up_queue.get();
++  if (wake_up_queue->empty() && non_waking_queue->empty()) {
++    return;
++  }
++  const TimeTicks now = lazy_now->Now();
++  const bool wake_up_ready = wake_up_queue->has_ready_wake_up(now);
++  const bool non_waking_ready = non_waking_queue->has_ready_wake_up(now);
++  if (!wake_up_ready && !non_waking_ready) [[likely]] {
++    return;
++  }
++
+   EnqueueOrder delayed_task_group_enqueue_order = GetNextSequenceNumber();
+-  main_thread_only().wake_up_queue->MoveReadyDelayedTasksToWorkQueues(
+-      lazy_now, delayed_task_group_enqueue_order);
+-  main_thread_only()
+-      .non_waking_wake_up_queue->MoveReadyDelayedTasksToWorkQueues(
+-          lazy_now, delayed_task_group_enqueue_order);
++  if (wake_up_ready) {
++    wake_up_queue->MoveReadyDelayedTasksToWorkQueues(
++        lazy_now, delayed_task_group_enqueue_order);
++  }
++  if (non_waking_ready) {
++    non_waking_queue->MoveReadyDelayedTasksToWorkQueues(
++        lazy_now, delayed_task_group_enqueue_order);
++  }
+ }
+ 
+ void SequenceManagerImpl::OnBeginNestedRunLoop() {
+@@ -494,6 +509,10 @@ SequenceManagerImpl::SelectNextTaskImpl(LazyNow& lazy_now,
+   TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("sequence_manager"),
+                "SequenceManagerImpl::SelectNextTask");
+ 
++  if (IsAdaptiveDeadlineMode(main_thread_only().selector.scheduling_mode())) {
++    main_thread_only().selector.SetSelectionReferenceTime(lazy_now.Now());
++  }
++
+   ReloadEmptyWorkQueues();
+   MoveReadyDelayedTasksToWorkQueues(&lazy_now);
+ 
+@@ -556,8 +575,10 @@ SequenceManagerImpl::SelectNextTaskImpl(LazyNow& lazy_now,
+         executing_task.pending_task,
+         executing_task.task_queue->task_execution_trace_logger(),
+         executing_task.priority,
+-        settings().priority_settings.TaskPriorityToThreadType(
+-            executing_task.priority),
++        IsAdaptiveDeadlineMode(main_thread_only().selector.scheduling_mode())
++            ? ThreadType::kMaxValue
++            : settings().priority_settings.TaskPriorityToThreadType(
++                  executing_task.priority),
+         executing_task.task_queue_name);
+   }
+ }
+@@ -569,6 +590,10 @@ void SequenceManagerImpl::DidRunTask(LazyNow& lazy_now) {
+       *main_thread_only().task_execution_stack.rbegin();
+ 
+   NotifyDidProcessTask(&executing_task, &lazy_now);
++  if (IsAdaptiveDeadlineMode(main_thread_only().selector.scheduling_mode()) &&
++      lazy_now.has_value()) {
++    main_thread_only().selector.SetSelectionReferenceTime(lazy_now.Now());
++  }
+   main_thread_only().task_execution_stack.pop_back();
+ 
+   if (main_thread_only().nesting_depth == 0) {
+@@ -884,6 +909,44 @@ void SequenceManagerImpl::RemoveTaskObserver(TaskObserver* task_observer) {
+   main_thread_only().task_observers.RemoveObserver(task_observer);
+ }
+ 
++void SequenceManagerImpl::SetSchedulingMode(SchedulingMode mode) {
++  DCHECK_CALLED_ON_VALID_THREAD(associated_thread_->thread_checker);
++  if (IsAdaptiveDeadlineMode(mode)) {
++    main_thread_only().selector.SetSelectionReferenceTime(
++        main_thread_clock()->NowTicks());
++  }
++  main_thread_only().selector.SetSchedulingMode(mode);
++}
++
++SchedulingMode SequenceManagerImpl::GetSchedulingMode() const {
++  DCHECK_CALLED_ON_VALID_THREAD(associated_thread_->thread_checker);
++  return main_thread_only().selector.scheduling_mode();
++}
++
++bool SequenceManagerImpl::HasOtherRunnableQueues(
++    const internal::TaskQueueImpl* exclude_queue) const {
++  DCHECK_CALLED_ON_VALID_THREAD(associated_thread_->thread_checker);
++  const TaskQueue::QueuePriority max_priority =
++      exclude_queue ? exclude_queue->GetQueuePriority()
++                    : settings().priority_settings.priority_count();
++  for (const internal::TaskQueueImpl* queue :
++       main_thread_only().active_queues) {
++    if (queue == exclude_queue || !queue->IsQueueEnabled() ||
++        queue->GetQueuePriority() > max_priority) {
++      continue;
++    }
++    if (!queue->immediate_work_queue()->BlockedByFence() &&
++        !queue->immediate_work_queue()->Empty()) {
++      return true;
++    }
++    if (!queue->delayed_work_queue()->BlockedByFence() &&
++        !queue->delayed_work_queue()->Empty()) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ void SequenceManagerImpl::AddTaskTimeObserver(
+     TaskTimeObserver* task_time_observer) {
+   DCHECK_CALLED_ON_VALID_THREAD(associated_thread_->thread_checker);
+diff --git a/base/task/sequence_manager/sequence_manager_impl.h b/base/task/sequence_manager/sequence_manager_impl.h
+index 899328a353..b5373c6ad1 100644
+--- a/base/task/sequence_manager/sequence_manager_impl.h
++++ b/base/task/sequence_manager/sequence_manager_impl.h
+@@ -171,6 +171,9 @@ class BASE_EXPORT SequenceManagerImpl
+   void AttachToMessagePump();
+ #endif
+   bool IsIdleForTesting() override;
++  void SetSchedulingMode(SchedulingMode mode) override;
++  SchedulingMode GetSchedulingMode() const override;
++  bool HasOtherRunnableQueues(const internal::TaskQueueImpl* exclude_queue) const;
+   void EnableMessagePumpTimeKeeperMetrics(
+       const char* thread_name,
+       bool wall_time_based_metrics_enabled_for_testing = false);
+diff --git a/base/task/sequence_manager/task_queue.cc b/base/task/sequence_manager/task_queue.cc
+index 6f7d0ddb2a..da515dc13b 100644
+--- a/base/task/sequence_manager/task_queue.cc
++++ b/base/task/sequence_manager/task_queue.cc
+@@ -150,4 +150,20 @@ TaskQueue::Handle TaskQueue::CreateUnbound(const TaskQueue::Spec& spec) {
+       /*sequence_manager=*/nullptr, /*wake_up_queue=*/nullptr, spec));
+ }
+ 
++DeadlinePolicy TaskQueue::GetDeadlinePolicy() const {
++  return DeadlinePolicy();
++}
++
++bool TaskQueue::IsDeferredAt(TimeTicks now) const {
++  return false;
++}
++
++std::optional<TimeTicks> TaskQueue::GetNextReadyTaskQueueTime() const {
++  return std::nullopt;
++}
++
++bool TaskQueue::HasOtherRunnableWorkQueues() const {
++  return false;
++}
++
+ }  // namespace base::sequence_manager
+diff --git a/base/task/sequence_manager/task_queue.h b/base/task/sequence_manager/task_queue.h
+index 9e2f96c0b9..6a7e97c576 100644
+--- a/base/task/sequence_manager/task_queue.h
++++ b/base/task/sequence_manager/task_queue.h
+@@ -15,6 +15,7 @@
+ #include "base/check.h"
+ #include "base/task/common/checked_lock.h"
+ #include "base/task/common/lazy_now.h"
++#include "base/task/sequence_manager/deadline_policy.h"
+ #include "base/task/sequence_manager/tasks.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/task_observer.h"
+@@ -357,6 +358,15 @@ class BASE_EXPORT TaskQueue {
+   // Returns the current queue priority.
+   virtual QueuePriority GetQueuePriority() const = 0;
+ 
++  // Sets or gets the adaptive deadline policy for this queue.
++  virtual void SetDeadlinePolicy(const DeadlinePolicy& policy) {}
++  virtual DeadlinePolicy GetDeadlinePolicy() const;
++  virtual void DeferQueueUntil(TimeTicks resume_time) {}
++  virtual void ClearDeferral() {}
++  virtual bool IsDeferredAt(TimeTicks now) const;
++  virtual std::optional<TimeTicks> GetNextReadyTaskQueueTime() const;
++  virtual bool HasOtherRunnableWorkQueues() const;
++
+   // These functions can only be called on the same thread that the task queue
+   // manager executes its tasks on.
+   virtual void AddTaskObserver(TaskObserver* task_observer) = 0;
+diff --git a/base/task/sequence_manager/task_queue_impl.cc b/base/task/sequence_manager/task_queue_impl.cc
+index a4e07bf895..f8325c8430 100644
+--- a/base/task/sequence_manager/task_queue_impl.cc
++++ b/base/task/sequence_manager/task_queue_impl.cc
+@@ -852,6 +852,13 @@ void TaskQueueImpl::SetQueuePriority(TaskQueue::QueuePriority priority) {
+   }
+   sequence_manager_->main_thread_only().selector.SetQueuePriority(this,
+                                                                   priority);
++  if (main_thread_only()
++          .immediate_work_queue->deadline_policy()
++          .legacy_priority == previous_priority) {
++    DeadlinePolicy default_policy = DeadlinePolicy::FromPriority(priority);
++    main_thread_only().immediate_work_queue->SetDeadlinePolicy(default_policy);
++    main_thread_only().delayed_work_queue->SetDeadlinePolicy(default_policy);
++  }
+ 
+ #if BUILDFLAG(IS_WIN)
+   // Updating queue priority can change whether high resolution timer is needed.
+@@ -883,6 +890,54 @@ TaskQueue::QueuePriority TaskQueueImpl::GetQueuePriority() const {
+   return static_cast<TaskQueue::QueuePriority>(set_index);
+ }
+ 
++void TaskQueueImpl::SetDeadlinePolicy(const DeadlinePolicy& policy) {
++  main_thread_only().immediate_work_queue->SetDeadlinePolicy(policy);
++  main_thread_only().delayed_work_queue->SetDeadlinePolicy(policy);
++}
++
++DeadlinePolicy TaskQueueImpl::GetDeadlinePolicy() const {
++  return main_thread_only().immediate_work_queue->deadline_policy();
++}
++
++void TaskQueueImpl::DeferQueueUntil(TimeTicks resume_time) {
++  main_thread_only().immediate_work_queue->SetDeferredUntil(resume_time);
++  main_thread_only().delayed_work_queue->SetDeferredUntil(resume_time);
++}
++
++void TaskQueueImpl::ClearDeferral() {
++  main_thread_only().immediate_work_queue->ClearDeferral();
++  main_thread_only().delayed_work_queue->ClearDeferral();
++}
++
++bool TaskQueueImpl::IsDeferredAt(TimeTicks now) const {
++  return main_thread_only().immediate_work_queue->IsDeferredAt(now) ||
++         main_thread_only().delayed_work_queue->IsDeferredAt(now);
++}
++
++std::optional<TimeTicks> TaskQueueImpl::GetNextReadyTaskQueueTime() const {
++  const Task* imm = main_thread_only().immediate_work_queue->GetFrontTask();
++  const Task* del = main_thread_only().delayed_work_queue->GetFrontTask();
++  std::optional<TimeTicks> best;
++  if (imm && !imm->queue_time.is_null()) {
++    best = imm->queue_time;
++  }
++  if (del) {
++    TimeTicks t =
++        !del->delayed_run_time.is_null() ? del->delayed_run_time : del->queue_time;
++    if (!t.is_null() && (!best || t < *best)) {
++      best = t;
++    }
++  }
++  return best;
++}
++
++bool TaskQueueImpl::HasOtherRunnableWorkQueues() const {
++  if (!sequence_manager_) {
++    return false;
++  }
++  return sequence_manager_->HasOtherRunnableQueues(this);
++}
++
+ DictValue TaskQueueImpl::AsValue(TimeTicks now, bool force_verbose) const {
+   base::internal::CheckedAutoLock lock(any_thread_lock_);
+   DictValue state;
+diff --git a/base/task/sequence_manager/task_queue_impl.h b/base/task/sequence_manager/task_queue_impl.h
+index e3e5b58caa..532fc550fa 100644
+--- a/base/task/sequence_manager/task_queue_impl.h
++++ b/base/task/sequence_manager/task_queue_impl.h
+@@ -151,6 +151,13 @@ class BASE_EXPORT TaskQueueImpl : public TaskQueue {
+   std::unique_ptr<QueueEnabledVoter> CreateQueueEnabledVoter() override;
+   void RemoveCancelledTasks() override;
+   bool IsBlockedByScopedExecutionFences() override;
++  void SetDeadlinePolicy(const DeadlinePolicy& policy) override;
++  DeadlinePolicy GetDeadlinePolicy() const override;
++  void DeferQueueUntil(TimeTicks resume_time) override;
++  void ClearDeferral() override;
++  bool IsDeferredAt(TimeTicks now) const override;
++  std::optional<TimeTicks> GetNextReadyTaskQueueTime() const override;
++  bool HasOtherRunnableWorkQueues() const override;
+ 
+   void BindToCurrentThread();
+   void SetQueueEnabled(bool enabled);
+diff --git a/base/task/sequence_manager/task_queue_selector.cc b/base/task/sequence_manager/task_queue_selector.cc
+index b95113b17d..9e46ae1f7c 100644
+--- a/base/task/sequence_manager/task_queue_selector.cc
++++ b/base/task/sequence_manager/task_queue_selector.cc
+@@ -169,10 +169,94 @@ bool TaskQueueSelector::CheckContainsQueueForTest(
+ }
+ #endif
+ 
++void TaskQueueSelector::SetSchedulingMode(SchedulingMode mode) {
++  DCHECK_CALLED_ON_VALID_THREAD(associated_thread_->thread_checker);
++  scheduling_mode_ = mode;
++  delayed_work_queue_sets_.SetSchedulingMode(mode, selection_reference_time_);
++  immediate_work_queue_sets_.SetSchedulingMode(mode, selection_reference_time_);
++}
++
++WorkQueue* TaskQueueSelector::SelectWorkQueueToServiceWithDeadline(
++    TimeTicks now,
++    SelectTaskOption option) {
++  DCHECK_CALLED_ON_VALID_THREAD(associated_thread_->thread_checker);
++  if (!active_priority_tracker_.HasActivePriority()) [[unlikely]] {
++    return nullptr;
++  }
++
++  const size_t imm_size = immediate_work_queue_sets_.deadline_heap_size();
++  if (option == SelectTaskOption::kSkipDelayedTask) [[unlikely]] {
++    return imm_size > 0
++               ? immediate_work_queue_sets_.GetEarliestDeadlineQueue()
++               : nullptr;
++  }
++
++  const size_t del_size = delayed_work_queue_sets_.deadline_heap_size();
++  if (del_size == 0) [[likely]] {
++    if (imm_size == 0) [[unlikely]] {
++      return nullptr;
++    }
++    if (imm_size > 1 &&
++        immediate_work_queue_sets_.has_dynamic_deadline_queues() &&
++        !now.is_null() &&
++        (last_deadline_refresh_time_.is_null() ||
++         (now - last_deadline_refresh_time_) >= Milliseconds(4))) [[unlikely]] {
++      last_deadline_refresh_time_ = now;
++      immediate_work_queue_sets_.RefreshApproachingDeadlines(now);
++    }
++    immediate_starvation_count_ = 0;
++    return immediate_work_queue_sets_.GetEarliestDeadlineQueue();
++  }
++
++  if (imm_size == 0) {
++    if (del_size > 1 &&
++        delayed_work_queue_sets_.has_dynamic_deadline_queues() &&
++        !now.is_null() &&
++        (last_deadline_refresh_time_.is_null() ||
++         (now - last_deadline_refresh_time_) >= Milliseconds(4))) [[unlikely]] {
++      last_deadline_refresh_time_ = now;
++      delayed_work_queue_sets_.RefreshApproachingDeadlines(now);
++    }
++    return delayed_work_queue_sets_.GetEarliestDeadlineQueue();
++  }
++
++  if ((immediate_work_queue_sets_.has_dynamic_deadline_queues() ||
++       delayed_work_queue_sets_.has_dynamic_deadline_queues()) &&
++      !now.is_null() &&
++      (last_deadline_refresh_time_.is_null() ||
++       (now - last_deadline_refresh_time_) >= Milliseconds(4))) [[unlikely]] {
++    last_deadline_refresh_time_ = now;
++    immediate_work_queue_sets_.RefreshApproachingDeadlines(now);
++    delayed_work_queue_sets_.RefreshApproachingDeadlines(now);
++  }
++
++  static const int kMaxDelayedStarvationTasks = 3;
++  if (immediate_starvation_count_ >= kMaxDelayedStarvationTasks) [[unlikely]] {
++    immediate_starvation_count_ = 0;
++    return immediate_work_queue_sets_.GetEarliestDeadlineQueue();
++  }
++
++  if (immediate_work_queue_sets_.GetEarliestDeadlineOrder() <
++      delayed_work_queue_sets_.GetEarliestDeadlineOrder()) {
++    immediate_starvation_count_ = 0;
++    return immediate_work_queue_sets_.GetEarliestDeadlineQueue();
++  }
++  immediate_starvation_count_++;
++  return delayed_work_queue_sets_.GetEarliestDeadlineQueue();
++}
++
+ WorkQueue* TaskQueueSelector::SelectWorkQueueToService(
+     SelectTaskOption option) {
+   DCHECK_CALLED_ON_VALID_THREAD(associated_thread_->thread_checker);
+ 
++  if (IsAdaptiveDeadlineMode(scheduling_mode_)) {
++    WorkQueue* dl_queue = SelectWorkQueueToServiceWithDeadline(
++        selection_reference_time_, option);
++    if (dl_queue) {
++      return dl_queue;
++    }
++  }
++
+   auto highest_priority = GetHighestPendingPriority(option);
+   if (!highest_priority.has_value()) {
+     return nullptr;
+diff --git a/base/task/sequence_manager/task_queue_selector.h b/base/task/sequence_manager/task_queue_selector.h
+index 9a651cb1b0..a97e72f668 100644
+--- a/base/task/sequence_manager/task_queue_selector.h
++++ b/base/task/sequence_manager/task_queue_selector.h
+@@ -66,6 +66,17 @@ class BASE_EXPORT TaskQueueSelector : public WorkQueueSets::Observer {
+   WorkQueue* SelectWorkQueueToService(
+       SelectTaskOption option = SelectTaskOption::kDefault);
+ 
++  void SetSchedulingMode(SchedulingMode mode);
++  SchedulingMode scheduling_mode() const { return scheduling_mode_; }
++  void SetSelectionReferenceTime(TimeTicks now) {
++    selection_reference_time_ = now;
++    immediate_work_queue_sets_.set_last_reference_time(now);
++    delayed_work_queue_sets_.set_last_reference_time(now);
++  }
++  WorkQueue* SelectWorkQueueToServiceWithDeadline(
++      TimeTicks now,
++      SelectTaskOption option = SelectTaskOption::kDefault);
++
+   // Serialize the selector state for tracing/debugging.
+   DictValue AsValue() const;
+ 
+@@ -256,6 +267,9 @@ class BASE_EXPORT TaskQueueSelector : public WorkQueueSets::Observer {
+   WorkQueueSets delayed_work_queue_sets_;
+   WorkQueueSets immediate_work_queue_sets_;
+   int immediate_starvation_count_ = 0;
++  SchedulingMode scheduling_mode_ = SchedulingMode::kLegacyPriority;
++  TimeTicks selection_reference_time_;
++  TimeTicks last_deadline_refresh_time_;
+ 
+   raw_ptr<Observer> task_queue_selector_observer_ = nullptr;  // Not owned.
+ };
+diff --git a/base/task/sequence_manager/thread_controller_with_message_pump_impl.cc b/base/task/sequence_manager/thread_controller_with_message_pump_impl.cc
+index 74715c37cd..e2c9cbbfb2 100644
+--- a/base/task/sequence_manager/thread_controller_with_message_pump_impl.cc
++++ b/base/task/sequence_manager/thread_controller_with_message_pump_impl.cc
+@@ -327,9 +327,12 @@ void ThreadControllerWithMessagePumpImpl::BeforeWait() {
+ MessagePump::Delegate::NextWorkInfo
+ ThreadControllerWithMessagePumpImpl::DoWork() {
+ #if BUILDFLAG(IS_WIN)
+-  // We've been already in a wakeup here. Deactivate the high res timer of OS
+-  // immediately instead of waiting for next DoIdleWork().
+-  if (main_thread_only().in_high_res_mode) {
++  // Avoid redundant timeEndPeriod(1)/timeBeginPeriod(1) kernel syscalls on
++  // every wakeup during a burst when another high-res wakeup is still pending;
++  // DoIdleWork() will deactivate high-res mode as soon as no high-res wakeup
++  // remains.
++  if (main_thread_only().in_high_res_mode &&
++      !main_thread_only().task_source->NextWakeUpNeedsHighRes()) {
+     main_thread_only().in_high_res_mode = false;
+     Time::ActivateHighResolutionTimer(false);
+   }
+@@ -404,9 +407,11 @@ std::optional<WakeUp> ThreadControllerWithMessagePumpImpl::DoWorkImpl(
+   DCHECK(main_thread_only().task_source);
+ 
+   // Keep running tasks for up to 8ms before yielding to the pump when tasks are
+-  // run by batches.
++  // run by batches, unless an explicit larger `work_batch_size` is configured.
+   const base::TimeDelta batch_duration =
+-      RunsTasksByBatches() ? base::Milliseconds(8) : base::Milliseconds(0);
++      (RunsTasksByBatches() && main_thread_only().work_batch_size == 1)
++          ? base::Milliseconds(8)
++          : base::Milliseconds(0);
+ 
+   const std::optional<base::TimeTicks> start_time =
+       batch_duration.is_zero()
+@@ -438,7 +443,11 @@ std::optional<WakeUp> ThreadControllerWithMessagePumpImpl::DoWorkImpl(
+     std::optional<SequencedTaskSource::SelectedTask> selected_task =
+         main_thread_only().task_source->SelectNextTask(lazy_now_select_task,
+                                                        select_task_option);
+-    LazyNow lazy_now_task_selected(time_source_);
++    LazyNow lazy_now_task_selected(
++        (is_main_thread_ && lazy_now_select_task.has_value())
++            ? std::optional<TimeTicks>(lazy_now_select_task.Now())
++            : std::nullopt,
++        time_source_);
+     run_level_tracker_.OnApplicationTaskSelected(
+         (selected_task && selected_task->task.delayed_run_time.is_null())
+             ? selected_task->task.queue_time
+diff --git a/base/task/sequence_manager/wake_up_queue.h b/base/task/sequence_manager/wake_up_queue.h
+index 43920f060a..1abce4a42e 100644
+--- a/base/task/sequence_manager/wake_up_queue.h
++++ b/base/task/sequence_manager/wake_up_queue.h
+@@ -48,6 +48,12 @@ class BASE_EXPORT WakeUpQueue {
+   // Returns true if there are no pending delayed tasks.
+   bool empty() const { return wake_up_queue_.empty(); }
+ 
++  // Returns true if the earliest scheduled wake-up is ripe at `now`.
++  bool has_ready_wake_up(TimeTicks now) const {
++    return !wake_up_queue_.empty() &&
++           wake_up_queue_.top().wake_up.earliest_time() <= now;
++  }
++
+   // Moves ready delayed tasks in TaskQueues to delayed WorkQueues, consuming
+   // expired wake-ups in the process.
+   void MoveReadyDelayedTasksToWorkQueues(LazyNow* lazy_now,
+diff --git a/base/task/sequence_manager/work_queue.cc b/base/task/sequence_manager/work_queue.cc
+index 43e64a4f2a..b5b8f7153d 100644
+--- a/base/task/sequence_manager/work_queue.cc
++++ b/base/task/sequence_manager/work_queue.cc
+@@ -21,7 +21,7 @@ namespace base::sequence_manager::internal {
+ WorkQueue::WorkQueue(TaskQueueImpl* task_queue,
+                      const char* name,
+                      QueueType queue_type)
+-    : task_queue_(task_queue), name_(name), queue_type_(queue_type) {}
++    : task_queue_(task_queue), queue_type_(queue_type), name_(name) {}
+ 
+ ListValue WorkQueue::AsValue(TimeTicks now) const {
+   ListValue state;
+@@ -72,6 +72,118 @@ std::optional<TaskOrder> WorkQueue::GetFrontTaskOrder() const {
+   return tasks_.front().task_order();
+ }
+ 
++EffectiveDeadlineOrder WorkQueue::UpdateFrontTaskCachedDeadline() {
++  EffectiveDeadlineOrder result;
++  result.legacy_priority = static_cast<uint8_t>(work_queue_set_index_);
++  if (tasks_.empty()) [[unlikely]] {
++    cached_front_base_deadline_ = TimeTicks::Max();
++    cached_front_approaching_threshold_ = TimeTicks::Max();
++    cached_front_sort_key_ = EffectiveDeadlineOrder::PackSortKey(
++        TimeTicks::Max(), result.legacy_priority);
++    result.effective_deadline = TimeTicks::Max();
++    result.sort_key = cached_front_sort_key_;
++    return result;
++  }
++  Task& front_task = tasks_.front();
++  if (front_task.delayed_run_time.is_null() &&
++      front_task.queue_time.is_null()) {
++    const TimeTicks ref_now =
++        work_queue_sets_ ? work_queue_sets_->last_reference_time() : TimeTicks();
++    front_task.queue_time =
++        !ref_now.is_null()
++            ? ref_now
++            : ((task_queue_ && task_queue_->sequence_manager())
++                   ? task_queue_->sequence_manager()->NowTicks()
++                   : TimeTicks::Now());
++  }
++  const TimeTicks ready_time = !front_task.delayed_run_time.is_null()
++                                   ? front_task.delayed_run_time
++                                   : front_task.queue_time;
++  cached_front_base_deadline_ = ready_time + deadline_policy_.slack_budget;
++  cached_front_sort_key_ = EffectiveDeadlineOrder::PackSortKey(
++      cached_front_base_deadline_, result.legacy_priority);
++  if (deadline_policy_.min_deadline < deadline_policy_.max_deadline) [[unlikely]] {
++    const TimeDelta threshold = Microseconds(
++        EffectiveDeadlineOrder::ComputeApproachingThresholdUs(
++            deadline_policy_));
++    cached_front_approaching_threshold_ =
++        threshold.is_positive() ? (cached_front_base_deadline_ - threshold)
++                                : TimeTicks::Max();
++  } else {
++    cached_front_approaching_threshold_ = TimeTicks::Max();
++  }
++  result.effective_deadline = cached_front_base_deadline_;
++  result.sort_key = cached_front_sort_key_;
++  result.task_order = front_task.task_order();
++  return result;
++}
++
++std::optional<EffectiveDeadlineOrder>
++WorkQueue::GetFrontEffectiveDeadlineOrder(TimeTicks now) const {
++  if (tasks_.empty() || BlockedByFence()) [[unlikely]] {
++    return std::nullopt;
++  }
++  const Task& front_task = tasks_.front();
++
++  // Fast Path (Speedometer Short-Burst Common Case):
++  // When no deferral is active (`deferred_until_.is_null()`) and `now` has not
++  // entered the approaching-deadline threshold window, use the precomputed
++  // `cached_front_base_deadline_` and `cached_front_sort_key_` directly.
++  if (deferred_until_.is_null() &&
++      (now.is_null() || now < cached_front_approaching_threshold_)) [[likely]] {
++    EffectiveDeadlineOrder result;
++    result.sort_key = cached_front_sort_key_;
++    result.effective_deadline = cached_front_base_deadline_;
++    result.legacy_priority =
++        static_cast<uint8_t>(work_queue_set_index_);
++    result.task_order = front_task.task_order();
++    return result;
++  }
++
++  const TimeTicks ready_time = !front_task.delayed_run_time.is_null()
++                                   ? front_task.delayed_run_time
++                                   : front_task.queue_time;
++  EffectiveDeadlineOrder result;
++  result.effective_deadline = EffectiveDeadlineOrder::ComputeEffectiveDeadline(
++      ready_time, TimeTicks(), deferred_until_, now, deadline_policy_);
++  result.legacy_priority =
++      static_cast<uint8_t>(work_queue_set_index_);
++  result.sort_key = EffectiveDeadlineOrder::PackSortKey(
++      result.effective_deadline, result.legacy_priority);
++  result.task_order = front_task.task_order();
++  return result;
++}
++
++void WorkQueue::SetDeadlinePolicy(const DeadlinePolicy& policy) {
++  if (deadline_policy_ == policy) {
++    return;
++  }
++  deadline_policy_ = policy;
++  if (work_queue_sets_ && !tasks_.empty() && !BlockedByFence()) {
++    work_queue_sets_->UpdateDeadlineHeapForQueue(this);
++  }
++}
++
++void WorkQueue::SetDeferredUntil(TimeTicks resume_time) {
++  if (deferred_until_ == resume_time) {
++    return;
++  }
++  deferred_until_ = resume_time;
++  if (work_queue_sets_ && !tasks_.empty() && !BlockedByFence()) {
++    work_queue_sets_->UpdateDeadlineHeapForQueue(this);
++  }
++}
++
++void WorkQueue::ClearDeferral() {
++  if (deferred_until_.is_null()) {
++    return;
++  }
++  deferred_until_ = TimeTicks();
++  if (work_queue_sets_ && !tasks_.empty() && !BlockedByFence()) {
++    work_queue_sets_->UpdateDeadlineHeapForQueue(this);
++  }
++}
++
+ void WorkQueue::Push(Task task) {
+   bool was_empty = tasks_.empty();
+ #ifndef NDEBUG
+diff --git a/base/task/sequence_manager/work_queue.h b/base/task/sequence_manager/work_queue.h
+index caa5c5b056..9d951e656a 100644
+--- a/base/task/sequence_manager/work_queue.h
++++ b/base/task/sequence_manager/work_queue.h
+@@ -11,6 +11,7 @@
+ #include "base/containers/intrusive_heap.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/raw_ptr_exclusion.h"
++#include "base/task/sequence_manager/deadline_policy.h"
+ #include "base/task/sequence_manager/fence.h"
+ #include "base/task/sequence_manager/sequenced_task_source.h"
+ #include "base/task/sequence_manager/task_queue_impl.h"
+@@ -67,6 +68,26 @@ class BASE_EXPORT WorkQueue {
+   // hasn't been reached, otherwise returns nullopt.
+   std::optional<TaskOrder> GetFrontTaskOrder() const;
+ 
++  // Returns the front task's EffectiveDeadlineOrder at `now` if `tasks_` is
++  // non-empty and not blocked by a fence.
++  std::optional<EffectiveDeadlineOrder> GetFrontEffectiveDeadlineOrder(
++      TimeTicks now) const;
++
++  void SetDeadlinePolicy(const DeadlinePolicy& policy);
++  const DeadlinePolicy& deadline_policy() const { return deadline_policy_; }
++
++  void SetDeferredUntil(TimeTicks resume_time);
++  void ClearDeferral();
++  TimeTicks deferred_until() const { return deferred_until_; }
++  bool IsDeferredAt(TimeTicks now) const {
++    return !deferred_until_.is_null() && deferred_until_ > now;
++  }
++
++  HeapHandle deadline_heap_handle() const { return deadline_heap_handle_; }
++  void set_deadline_heap_handle(HeapHandle handle) {
++    deadline_heap_handle_ = handle;
++  }
++
+   // Returns the first task in this queue or null if the queue is empty. This
+   // method ignores any fences.
+   const Task* GetFrontTask() const;
+@@ -168,6 +189,18 @@ class BASE_EXPORT WorkQueue {
+   void CollectTasksOlderThan(TaskOrder reference,
+                              std::vector<const Task*>* result) const;
+ 
++  EffectiveDeadlineOrder UpdateFrontTaskCachedDeadline();
++
++  bool has_dynamic_deadline() const {
++    return !deferred_until_.is_null() ||
++           !cached_front_approaching_threshold_.is_max();
++  }
++
++  bool NeedsDeadlineRefreshAt(TimeTicks now) const {
++    return !deferred_until_.is_null() ||
++           (!now.is_null() && now >= cached_front_approaching_threshold_);
++  }
++
+   bool InsertFenceImpl(Fence fence);
+ 
+   TaskQueueImpl::TaskDeque tasks_;
+@@ -184,9 +217,16 @@ class BASE_EXPORT WorkQueue {
+   // |heap_handle_| will be valid and correspond to this queue's location within
+   // an IntrusiveHeap inside the WorkQueueSet.
+   HeapHandle heap_handle_;
+-  const char* const name_;
++  HeapHandle deadline_heap_handle_;
++  uint64_t cached_front_sort_key_ =
++      EffectiveDeadlineOrder::PackSortKey(TimeTicks::Max(), 7);
++  TimeTicks cached_front_base_deadline_ = TimeTicks::Max();
++  TimeTicks cached_front_approaching_threshold_ = TimeTicks::Max();
+   std::optional<Fence> fence_;
+   const QueueType queue_type_;
++  DeadlinePolicy deadline_policy_;
++  TimeTicks deferred_until_;
++  const char* const name_;
+ };
+ 
+ }  // namespace internal
+diff --git a/base/task/sequence_manager/work_queue_sets.cc b/base/task/sequence_manager/work_queue_sets.cc
+index 2b3c06cef0..9b696df14e 100644
+--- a/base/task/sequence_manager/work_queue_sets.cc
++++ b/base/task/sequence_manager/work_queue_sets.cc
+@@ -9,6 +9,7 @@
+ #include "base/check_op.h"
+ #include "base/task/sequence_manager/task_order.h"
+ #include "base/task/sequence_manager/work_queue.h"
++#include "third_party/abseil-cpp/absl/container/inlined_vector.h"
+ 
+ namespace base::sequence_manager::internal {
+ 
+@@ -25,10 +26,65 @@ WorkQueueSets::WorkQueueSets(const char* name,
+ 
+ WorkQueueSets::~WorkQueueSets() = default;
+ 
++void WorkQueueSets::UpdateDeadlineHeapForQueue(WorkQueue* work_queue) {
++  if (!IsAdaptiveDeadlineMode(scheduling_mode_)) {
++    return;
++  }
++  if (work_queue->Empty() || work_queue->BlockedByFence()) {
++    if (work_queue->deadline_heap_handle().IsValid()) {
++      if (work_queue->deadline_heap_handle().index() == 0u) {
++        deadline_heap_.pop();
++      } else {
++        deadline_heap_.erase(work_queue->deadline_heap_handle());
++      }
++      DCHECK(!work_queue->deadline_heap_handle().IsValid());
++    }
++    return;
++  }
++  EffectiveDeadlineOrder dl_key = work_queue->UpdateFrontTaskCachedDeadline();
++  if (work_queue->has_dynamic_deadline()) [[unlikely]] {
++    has_dynamic_deadline_queues_ = true;
++    if (auto dynamic_key =
++            work_queue->GetFrontEffectiveDeadlineOrder(last_reference_time_)) {
++      dl_key = *dynamic_key;
++    }
++  }
++  if (work_queue->deadline_heap_handle().IsValid()) {
++    if (work_queue->deadline_heap_handle().index() == 0u) {
++      deadline_heap_.ReplaceTop({dl_key, work_queue});
++    } else {
++      deadline_heap_.Replace(work_queue->deadline_heap_handle(),
++                             {dl_key, work_queue});
++    }
++  } else {
++    deadline_heap_.insert({dl_key, work_queue});
++  }
++}
++
++void WorkQueueSets::SetSchedulingMode(SchedulingMode mode, TimeTicks now) {
++  if (!now.is_null()) {
++    last_reference_time_ = now;
++  }
++  if (scheduling_mode_ == mode) {
++    return;
++  }
++  scheduling_mode_ = mode;
++  has_dynamic_deadline_queues_ = false;
++  deadline_heap_.clear();
++  if (IsAdaptiveDeadlineMode(scheduling_mode_)) {
++    for (const auto& heap : work_queue_heaps_) {
++      for (const OldestTaskOrder& item : heap) {
++        UpdateDeadlineHeapForQueue(item.value);
++      }
++    }
++  }
++}
++
+ void WorkQueueSets::AddQueue(WorkQueue* work_queue, size_t set_index) {
+   DCHECK(!work_queue->work_queue_sets());
+   DCHECK_LT(set_index, work_queue_heaps_.size());
+   DCHECK(!work_queue->heap_handle().IsValid());
++  DCHECK(!work_queue->deadline_heap_handle().IsValid());
+   std::optional<TaskOrder> key = work_queue->GetFrontTaskOrder();
+   work_queue->AssignToWorkQueueSets(this);
+   work_queue->AssignSetIndex(set_index);
+@@ -37,6 +93,7 @@ void WorkQueueSets::AddQueue(WorkQueue* work_queue, size_t set_index) {
+   }
+   bool was_empty = work_queue_heaps_[set_index].empty();
+   work_queue_heaps_[set_index].insert({*key, work_queue});
++  UpdateDeadlineHeapForQueue(work_queue);
+   if (was_empty) {
+     observer_->WorkQueueSetBecameNonEmpty(set_index);
+   }
+@@ -45,6 +102,10 @@ void WorkQueueSets::AddQueue(WorkQueue* work_queue, size_t set_index) {
+ void WorkQueueSets::RemoveQueue(WorkQueue* work_queue) {
+   DCHECK_EQ(this, work_queue->work_queue_sets());
+   work_queue->AssignToWorkQueueSets(nullptr);
++  if (work_queue->deadline_heap_handle().IsValid()) {
++    deadline_heap_.erase(work_queue->deadline_heap_handle());
++    DCHECK(!work_queue->deadline_heap_handle().IsValid());
++  }
+   if (!work_queue->heap_handle().IsValid()) {
+     return;
+   }
+@@ -72,6 +133,7 @@ void WorkQueueSets::ChangeSetIndex(WorkQueue* work_queue, size_t set_index) {
+   work_queue_heaps_[old_set].erase(work_queue->heap_handle());
+   bool was_empty = work_queue_heaps_[set_index].empty();
+   work_queue_heaps_[set_index].insert({*key, work_queue});
++  UpdateDeadlineHeapForQueue(work_queue);
+   // Invoke `WorkQueueSetBecameNonEmpty()` before `WorkQueueSetBecameEmpty()` so
+   // `observer_` doesn't momentarily observe that all work queue sets are empty.
+   // TaskQueueSelectorTest.TestDisableEnable will fail if the order changes.
+@@ -89,6 +151,7 @@ void WorkQueueSets::OnQueuesFrontTaskChanged(WorkQueue* work_queue) {
+   DCHECK_LT(set_index, work_queue_heaps_.size());
+   DCHECK(work_queue->heap_handle().IsValid());
+   DCHECK(!work_queue_heaps_[set_index].empty()) << " set_index = " << set_index;
++  UpdateDeadlineHeapForQueue(work_queue);
+   if (auto key = work_queue->GetFrontTaskOrder()) {
+     // O(log n)
+     work_queue_heaps_[set_index].Replace(work_queue->heap_handle(),
+@@ -116,29 +179,35 @@ void WorkQueueSets::OnTaskPushedToEmptyQueue(WorkQueue* work_queue) {
+   DCHECK(!work_queue->heap_handle().IsValid());
+   bool was_empty = work_queue_heaps_[set_index].empty();
+   work_queue_heaps_[set_index].insert({*key, work_queue});
++  UpdateDeadlineHeapForQueue(work_queue);
+   if (was_empty) {
+     observer_->WorkQueueSetBecameNonEmpty(set_index);
+   }
+ }
+ 
+ void WorkQueueSets::OnPopMinQueueInSet(WorkQueue* work_queue) {
+-  // Assume that `work_queue` contains the lowest `TaskOrder`.
+   size_t set_index = work_queue->work_queue_set_index();
+   DCHECK_EQ(this, work_queue->work_queue_sets());
+   DCHECK_LT(set_index, work_queue_heaps_.size());
+   DCHECK(!work_queue_heaps_[set_index].empty()) << " set_index = " << set_index;
+-  DCHECK_EQ(work_queue_heaps_[set_index].top().value, work_queue)
+-      << " set_index = " << set_index;
+   DCHECK(work_queue->heap_handle().IsValid());
++  UpdateDeadlineHeapForQueue(work_queue);
+   if (auto key = work_queue->GetFrontTaskOrder()) {
+     // O(log n)
+-    work_queue_heaps_[set_index].ReplaceTop({*key, work_queue});
++    if (work_queue->heap_handle().index() == 0u) {
++      work_queue_heaps_[set_index].ReplaceTop({*key, work_queue});
++    } else {
++      work_queue_heaps_[set_index].Replace(work_queue->heap_handle(),
++                                           {*key, work_queue});
++    }
+   } else {
+     // O(log n)
+-    work_queue_heaps_[set_index].pop();
++    if (work_queue->heap_handle().index() == 0u) {
++      work_queue_heaps_[set_index].pop();
++    } else {
++      work_queue_heaps_[set_index].erase(work_queue->heap_handle());
++    }
+     DCHECK(!work_queue->heap_handle().IsValid());
+-    DCHECK(work_queue_heaps_[set_index].empty() ||
+-           work_queue_heaps_[set_index].top().value != work_queue);
+     if (work_queue_heaps_[set_index].empty()) {
+       observer_->WorkQueueSetBecameEmpty(set_index);
+     }
+@@ -147,6 +216,10 @@ void WorkQueueSets::OnPopMinQueueInSet(WorkQueue* work_queue) {
+ 
+ void WorkQueueSets::OnQueueBlocked(WorkQueue* work_queue) {
+   DCHECK_EQ(this, work_queue->work_queue_sets());
++  if (work_queue->deadline_heap_handle().IsValid()) {
++    deadline_heap_.erase(work_queue->deadline_heap_handle());
++    DCHECK(!work_queue->deadline_heap_handle().IsValid());
++  }
+   HeapHandle heap_handle = work_queue->heap_handle();
+   if (!heap_handle.IsValid()) {
+     return;
+@@ -159,6 +232,41 @@ void WorkQueueSets::OnQueueBlocked(WorkQueue* work_queue) {
+   }
+ }
+ 
++std::optional<WorkQueueAndDeadlineOrder>
++WorkQueueSets::GetEarliestDeadlineQueueAndOrder(TimeTicks now) const {
++  if (deadline_heap_.empty()) {
++    return std::nullopt;
++  }
++  const DeadlineTaskOrder& best = deadline_heap_.top();
++  DCHECK(best.value->deadline_heap_handle().IsValid());
++  return WorkQueueAndDeadlineOrder(*best.value, best.key);
++}
++
++void WorkQueueSets::RefreshApproachingDeadlines(TimeTicks now) {
++  last_reference_time_ = now;
++  if (!has_dynamic_deadline_queues_ ||
++      !IsAdaptiveDeadlineMode(scheduling_mode_) ||
++      deadline_heap_.size() <= 1) [[likely]] {
++    return;
++  }
++  absl::InlinedVector<WorkQueue*, 8> queues;
++  bool any_dynamic = false;
++  for (const DeadlineTaskOrder& item : deadline_heap_) {
++    if (item.value->has_dynamic_deadline()) {
++      any_dynamic = true;
++      if (item.value->NeedsDeadlineRefreshAt(now)) [[unlikely]] {
++        queues.push_back(item.value);
++      }
++    }
++  }
++  has_dynamic_deadline_queues_ = any_dynamic;
++  for (WorkQueue* wq : queues) {
++    if (auto dl_key = wq->GetFrontEffectiveDeadlineOrder(now)) {
++      deadline_heap_.Replace(wq->deadline_heap_handle(), {*dl_key, wq});
++    }
++  }
++}
++
+ std::optional<WorkQueueAndTaskOrder>
+ WorkQueueSets::GetOldestQueueAndTaskOrderInSet(size_t set_index) const {
+   DCHECK_LT(set_index, work_queue_heaps_.size());
+diff --git a/base/task/sequence_manager/work_queue_sets.h b/base/task/sequence_manager/work_queue_sets.h
+index e5eb160a3c..d08e0d0a2d 100644
+--- a/base/task/sequence_manager/work_queue_sets.h
++++ b/base/task/sequence_manager/work_queue_sets.h
+@@ -14,10 +14,12 @@
+ #include "base/dcheck_is_on.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/stack_allocated.h"
++#include "base/task/sequence_manager/deadline_policy.h"
+ #include "base/task/sequence_manager/sequence_manager.h"
+ #include "base/task/sequence_manager/task_order.h"
+ #include "base/task/sequence_manager/task_queue_impl.h"
+ #include "base/task/sequence_manager/work_queue.h"
++#include "base/time/time.h"
+ 
+ namespace base {
+ namespace sequence_manager {
+@@ -34,6 +36,18 @@ struct WorkQueueAndTaskOrder {
+   TaskOrder order;
+ };
+ 
++struct WorkQueueAndDeadlineOrder {
++  STACK_ALLOCATED();
++
++ public:
++  WorkQueueAndDeadlineOrder(WorkQueue& work_queue,
++                            const EffectiveDeadlineOrder& deadline_order)
++      : queue(&work_queue), order(deadline_order) {}
++
++  WorkQueue* queue = nullptr;
++  EffectiveDeadlineOrder order;
++};
++
+ // There is a min-heap for each scheduler priority which keeps track of which
+ // queue in the set has the oldest task (i.e. the one that should be run next if
+ // the TaskQueueSelector chooses to run a task a given priority).
+@@ -82,6 +96,35 @@ class BASE_EXPORT WorkQueueSets {
+   std::optional<WorkQueueAndTaskOrder> GetOldestQueueAndTaskOrderInSet(
+       size_t set_index) const;
+ 
++  void SetSchedulingMode(SchedulingMode mode, TimeTicks now = TimeTicks());
++  SchedulingMode scheduling_mode() const { return scheduling_mode_; }
++
++  // O(1) — returns the queue with the earliest effective deadline across all
++  // priority sets.
++  std::optional<WorkQueueAndDeadlineOrder> GetEarliestDeadlineQueueAndOrder(
++      TimeTicks now) const;
++
++  size_t deadline_heap_size() const { return deadline_heap_.size(); }
++
++  WorkQueue* GetEarliestDeadlineQueue() const {
++    DCHECK(!deadline_heap_.empty());
++    return deadline_heap_.top().value;
++  }
++
++  const EffectiveDeadlineOrder& GetEarliestDeadlineOrder() const {
++    DCHECK(!deadline_heap_.empty());
++    return deadline_heap_.top().key;
++  }
++
++  void UpdateDeadlineHeapForQueue(WorkQueue* work_queue);
++
++  void RefreshApproachingDeadlines(TimeTicks now);
++  bool has_dynamic_deadline_queues() const {
++    return has_dynamic_deadline_queues_;
++  }
++  void set_last_reference_time(TimeTicks now) { last_reference_time_ = now; }
++  TimeTicks last_reference_time() const { return last_reference_time_; }
++
+ #if DCHECK_IS_ON()
+   // O(1)
+   std::optional<WorkQueueAndTaskOrder> GetRandomQueueAndTaskOrderInSet(
+@@ -123,12 +166,36 @@ class BASE_EXPORT WorkQueueSets {
+     HeapHandle GetHeapHandle() const { return value->heap_handle(); }
+   };
+ 
++  struct DeadlineTaskOrder {
++    EffectiveDeadlineOrder key;
++    raw_ptr<WorkQueue, UnprotectedInReleaseForPerformance> value = nullptr;
++
++    bool operator>(const DeadlineTaskOrder& other) const {
++      return key > other.key;
++    }
++
++    void SetHeapHandle(HeapHandle handle) {
++      value->set_deadline_heap_handle(handle);
++    }
++
++    void ClearHeapHandle() { value->set_deadline_heap_handle(HeapHandle()); }
++
++    HeapHandle GetHeapHandle() const { return value->deadline_heap_handle(); }
++  };
++
+   const char* const name_;
+ 
+   // For each set |work_queue_heaps_| has a queue of WorkQueue ordered by the
+   // oldest task in each WorkQueue.
+   std::vector<IntrusiveHeap<OldestTaskOrder, std::greater<>>> work_queue_heaps_;
+ 
++  // Unified earliest-deadline-first (EDF) min-heap used when
++  // |scheduling_mode_ == SchedulingMode::kAdaptiveDeadline|.
++  IntrusiveHeap<DeadlineTaskOrder, std::greater<>> deadline_heap_;
++  SchedulingMode scheduling_mode_ = SchedulingMode::kLegacyPriority;
++  bool has_dynamic_deadline_queues_ = false;
++  TimeTicks last_reference_time_;
++
+ #if DCHECK_IS_ON()
+   static inline uint64_t MurmurHash3(uint64_t value) {
+     value ^= value >> 33;
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index 913815a9eb..92ab8e4461 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -4027,12 +4027,22 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+       blink::switches::kAllowPreCommitInput,
+       blink::switches::kDisableBackForwardCacheForWebSockets,
+       blink::switches::kBlinkSettings,
++      blink::switches::kBlinkAdaptiveDynamicBudget,
++      blink::switches::kBlinkAdaptiveGuardMs,
++      blink::switches::kBlinkAdaptivePromoRatio,
++      blink::switches::kBlinkAdaptiveRelaxAboveNominal,
++      blink::switches::kBlinkRtwqDisableDeadlineHints,
++      blink::switches::kBlinkRtwqDisablePCorePin,
++      blink::switches::kBlinkRtwqMmcssClass,
++      blink::switches::kBlinkRtwqPrivateQueue,
++      blink::switches::kBlinkSchedulerMode,
+       blink::switches::kDarkModeSettings,
+       blink::switches::kDefaultTileWidth,
+       blink::switches::kDefaultTileHeight,
+       blink::switches::kDisableImageAnimationResync,
+       blink::switches::kDisablePreferCompositingToLCDText,
+       blink::switches::kDisableRGBA4444Textures,
++      blink::switches::kEnableBlinkDeadlineScheduler,
+       blink::switches::kEnableDesktopAndroidScrollbars,
+       blink::switches::kEnableLeakDetectionHeapSnapshot,
+       blink::switches::kEnablePreferCompositingToLCDText,
+diff --git a/third_party/blink/common/switches.cc b/third_party/blink/common/switches.cc
+index 806725b9b5..6c667983c8 100644
+--- a/third_party/blink/common/switches.cc
++++ b/third_party/blink/common/switches.cc
+@@ -57,10 +57,48 @@ const char kDisableRGBA4444Textures[] = "disable-rgba-4444-textures";
+ // Disable rasterizer that writes directly to GPU memory associated with tiles.
+ const char kDisableZeroCopy[] = "disable-zero-copy";
+ 
++// Enables full dynamic EWMA budget contraction, early-completion deferral,
++// and relaxation in the Blink Adaptive Deadline Scheduler.
++const char kBlinkAdaptiveDynamicBudget[] = "blink-adaptive-dynamic-budget";
++
++// Overrides the admission-guard floor (in ms) for approaching-deadline
++// promotion in the Blink Adaptive Deadline Scheduler (0 = pure EDF).
++const char kBlinkAdaptiveGuardMs[] = "blink-adaptive-guard-ms";
++
++// Overrides the approaching-deadline promotion ratio in [0.0, 1.0].
++const char kBlinkAdaptivePromoRatio[] = "blink-adaptive-promo-ratio";
++
++// Allows adaptive deadline budgets to relax above nominal up to max_deadline.
++const char kBlinkAdaptiveRelaxAboveNominal[] =
++    "blink-adaptive-relax-above-nominal";
++
++// Disables idle-only RtwqSetDeadline2 hints in --blink-scheduler-mode=rtwq.
++const char kBlinkRtwqDisableDeadlineHints[] =
++    "blink-rtwq-disable-deadline-hints";
++
++// Disables hybrid P-core CpuSet pinning in --blink-scheduler-mode=rtwq.
++const char kBlinkRtwqDisablePCorePin[] = "blink-rtwq-disable-pcore-pin";
++
++// Selects the MMCSS task class (e.g., "Pro Audio", "Audio", "none") in
++// --blink-scheduler-mode=rtwq.
++const char kBlinkRtwqMmcssClass[] = "blink-rtwq-mmcss-class";
++
++// Uses a private RTWQ work queue instead of the shared MMCSS work queue in
++// --blink-scheduler-mode=rtwq.
++const char kBlinkRtwqPrivateQueue[] = "blink-rtwq-private-queue";
++
++// Selects the Blink main-thread scheduler mode: "legacy" (default), "adaptive",
++// or "rtwq".
++const char kBlinkSchedulerMode[] = "blink-scheduler-mode";
++
+ // Logs Runtime Call Stats. --single-process also needs to be used along with
+ // this for the stats to be logged.
+ const char kDumpRuntimeCallStats[] = "dump-blink-runtime-call-stats";
+ 
++// Enables the Adaptive Deadline-Based Blink Scheduler (EDF + SRPT + 60Hz
++// frame budget admission guard) in renderer processes.
++const char kEnableBlinkDeadlineScheduler[] = "enable-blink-deadline-scheduler";
++
+ // Enable desktop Android scrollbars.
+ const char kEnableDesktopAndroidScrollbars[] =
+     "enable-desktop-android-scrollbars";
+diff --git a/third_party/blink/public/common/switches.h b/third_party/blink/public/common/switches.h
+index f111b5be48..73a753267b 100644
+--- a/third_party/blink/public/common/switches.h
++++ b/third_party/blink/public/common/switches.h
+@@ -16,6 +16,15 @@ namespace switches {
+ // All switches in alphabetical order. The switches should be documented
+ // alongside the definition of their values in the .cc file.
+ BLINK_COMMON_EXPORT extern const char kAllowPreCommitInput[];
++BLINK_COMMON_EXPORT extern const char kBlinkAdaptiveDynamicBudget[];
++BLINK_COMMON_EXPORT extern const char kBlinkAdaptiveGuardMs[];
++BLINK_COMMON_EXPORT extern const char kBlinkAdaptivePromoRatio[];
++BLINK_COMMON_EXPORT extern const char kBlinkAdaptiveRelaxAboveNominal[];
++BLINK_COMMON_EXPORT extern const char kBlinkRtwqDisableDeadlineHints[];
++BLINK_COMMON_EXPORT extern const char kBlinkRtwqDisablePCorePin[];
++BLINK_COMMON_EXPORT extern const char kBlinkRtwqMmcssClass[];
++BLINK_COMMON_EXPORT extern const char kBlinkRtwqPrivateQueue[];
++BLINK_COMMON_EXPORT extern const char kBlinkSchedulerMode[];
+ BLINK_COMMON_EXPORT extern const char kBlinkSettings[];
+ BLINK_COMMON_EXPORT extern const char kDarkModeSettings[];
+ BLINK_COMMON_EXPORT extern const char kDataUrlInSvgUseEnabled[];
+@@ -28,6 +37,7 @@ BLINK_COMMON_EXPORT extern const char kDisablePreferCompositingToLCDText[];
+ BLINK_COMMON_EXPORT extern const char kDisableRGBA4444Textures[];
+ BLINK_COMMON_EXPORT extern const char kDisableZeroCopy[];
+ BLINK_COMMON_EXPORT extern const char kDumpRuntimeCallStats[];
++BLINK_COMMON_EXPORT extern const char kEnableBlinkDeadlineScheduler[];
+ BLINK_COMMON_EXPORT extern const char kEnableDesktopAndroidScrollbars[];
+ BLINK_COMMON_EXPORT extern const char
+     kEnableGpuMemoryBufferCompositorResources[];
+diff --git a/third_party/blink/renderer/platform/scheduler/BUILD.gn b/third_party/blink/renderer/platform/scheduler/BUILD.gn
+index cb95f0f8b2..e84149ea72 100644
+--- a/third_party/blink/renderer/platform/scheduler/BUILD.gn
++++ b/third_party/blink/renderer/platform/scheduler/BUILD.gn
+@@ -64,6 +64,8 @@ blink_platform_sources("scheduler") {
+     "common/tracing_helper.h",
+     "common/web_thread_scheduler.cc",
+     "common/worker_pool.cc",
++    "main_thread/adaptive_deadline_controller.cc",
++    "main_thread/adaptive_deadline_controller.h",
+     "main_thread/agent_group_scheduler_impl.cc",
+     "main_thread/agent_group_scheduler_impl.h",
+     "main_thread/attribution_group.h",
+diff --git a/third_party/blink/renderer/platform/scheduler/common/features.cc b/third_party/blink/renderer/platform/scheduler/common/features.cc
+index 16494eb71f..fe6006a9ee 100644
+--- a/third_party/blink/renderer/platform/scheduler/common/features.cc
++++ b/third_party/blink/renderer/platform/scheduler/common/features.cc
+@@ -5,6 +5,7 @@
+ #include "third_party/blink/renderer/platform/scheduler/common/features.h"
+ 
+ #include "base/command_line.h"
++#include "base/strings/string_util.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/switches.h"
+ 
+@@ -115,5 +116,64 @@ BASE_FEATURE(kBusyLoopLessWhenCompositorGesture,
+ BASE_FEATURE(kMemoryPurgeResetPressureOnForeground,
+              base::FEATURE_ENABLED_BY_DEFAULT);
+ 
++BASE_FEATURE(kBlinkAdaptiveDeadlineScheduler,
++             "BlinkAdaptiveDeadlineScheduler",
++             base::FEATURE_DISABLED_BY_DEFAULT);
++
++namespace {
++BASE_FEATURE(kBlinkSchedulerAdaptiveDeadline,
++             "BlinkSchedulerAdaptiveDeadline",
++             base::FEATURE_DISABLED_BY_DEFAULT);
++}  // namespace
++
++BASE_FEATURE_PARAM(int,
++                   kAdaptiveDeadlineHighMs,
++                   &kBlinkAdaptiveDeadlineScheduler,
++                   "high_deadline_ms",
++                   8);
++
++BASE_FEATURE_PARAM(int,
++                   kAdaptiveDeadlineNormalMs,
++                   &kBlinkAdaptiveDeadlineScheduler,
++                   "normal_deadline_ms",
++                   16);
++
++BASE_FEATURE_PARAM(int,
++                   kAdaptiveDeadlineLowMs,
++                   &kBlinkAdaptiveDeadlineScheduler,
++                   "low_deadline_ms",
++                   50);
++
++base::sequence_manager::SchedulingMode GetBlinkSchedulerMode() {
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch(switches::kBlinkSchedulerMode)) {
++    const std::string mode = base::ToLowerASCII(
++        cmd->GetSwitchValueASCII(switches::kBlinkSchedulerMode));
++    if (mode == "rtwq") {
++      return base::sequence_manager::SchedulingMode::kAdaptiveDeadlineRtwq;
++    }
++    if (mode == "adaptive") {
++      return base::sequence_manager::SchedulingMode::kAdaptiveDeadline;
++    }
++    if (mode == "legacy") {
++      return base::sequence_manager::SchedulingMode::kLegacyPriority;
++    }
++  }
++  if (base::FeatureList::IsEnabled(kBlinkAdaptiveDeadlineScheduler) ||
++      base::FeatureList::IsEnabled(kBlinkSchedulerAdaptiveDeadline)) {
++    return base::sequence_manager::SchedulingMode::kAdaptiveDeadline;
++  }
++  if (cmd && (cmd->HasSwitch(switches::kEnableBlinkDeadlineScheduler) ||
++              cmd->HasSwitch("enable-deadline-scheduling"))) {
++    return base::sequence_manager::SchedulingMode::kAdaptiveDeadline;
++  }
++  return base::sequence_manager::SchedulingMode::kLegacyPriority;
++}
++
++bool IsBlinkAdaptiveDeadlineSchedulerEnabled() {
++  return base::sequence_manager::IsAdaptiveDeadlineMode(
++      GetBlinkSchedulerMode());
++}
++
+ }  // namespace scheduler
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/platform/scheduler/common/features.h b/third_party/blink/renderer/platform/scheduler/common/features.h
+index f2580ba36f..279922fb58 100644
+--- a/third_party/blink/renderer/platform/scheduler/common/features.h
++++ b/third_party/blink/renderer/platform/scheduler/common/features.h
+@@ -7,6 +7,7 @@
+ 
+ #include "base/feature_list.h"
+ #include "base/metrics/field_trial_params.h"
++#include "base/task/sequence_manager/deadline_policy.h"
+ #include "base/time/time.h"
+ #include "third_party/blink/renderer/platform/platform_export.h"
+ 
+@@ -70,6 +71,16 @@ PLATFORM_EXPORT BASE_DECLARE_FEATURE(kBusyLoopLessWhenCompositorGesture);
+ // MEMORY_PRESSURE_LEVEL_CRITICAL.
+ PLATFORM_EXPORT BASE_DECLARE_FEATURE(kMemoryPurgeResetPressureOnForeground);
+ 
++// Enables the Adaptive Deadline-Based Blink Scheduler (EDF + SRPT + frame
++// budget admission guard), optionally paired with the Windows RTWQ/MMCSS OS
++// bridge (--blink-scheduler-mode=legacy|adaptive|rtwq).
++PLATFORM_EXPORT BASE_DECLARE_FEATURE(kBlinkAdaptiveDeadlineScheduler);
++PLATFORM_EXPORT BASE_DECLARE_FEATURE_PARAM(int, kAdaptiveDeadlineHighMs);
++PLATFORM_EXPORT BASE_DECLARE_FEATURE_PARAM(int, kAdaptiveDeadlineNormalMs);
++PLATFORM_EXPORT BASE_DECLARE_FEATURE_PARAM(int, kAdaptiveDeadlineLowMs);
++PLATFORM_EXPORT base::sequence_manager::SchedulingMode GetBlinkSchedulerMode();
++PLATFORM_EXPORT bool IsBlinkAdaptiveDeadlineSchedulerEnabled();
++
+ }  // namespace scheduler
+ }  // namespace blink
+ 
+diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/DEPS b/third_party/blink/renderer/platform/scheduler/main_thread/DEPS
+index 39785870f5..1fa07576e4 100644
+--- a/third_party/blink/renderer/platform/scheduler/main_thread/DEPS
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/DEPS
+@@ -18,8 +18,12 @@ specific_include_rules = {
+   "agent_interference_recorder.h": [
+     "+base/task/sequence_manager/enqueue_order.h"
+   ],
++  "main_thread_scheduler_impl.h": [
++    "+base/task/sequence_manager/rtwq_win_bridge.h",
++  ],
+   "main_thread_scheduler_impl.cc": [
+     "+base/android/self_compaction_manager.h",
++    "+base/task/sequence_manager/rtwq_win_bridge.h",
+     "+cc/base/features.h"
+   ],
+   "main_thread_scheduler_impl_unittest.cc": [
+diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/adaptive_deadline_controller.cc b/third_party/blink/renderer/platform/scheduler/main_thread/adaptive_deadline_controller.cc
+new file mode 100644
+index 0000000000..da50192cdb
+--- /dev/null
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/adaptive_deadline_controller.cc
+@@ -0,0 +1,131 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/platform/scheduler/main_thread/adaptive_deadline_controller.h"
++
++#include <algorithm>
++
++namespace blink::scheduler {
++
++AdaptiveDeadlineController::AdaptiveDeadlineController(
++    base::sequence_manager::DeadlinePolicy policy)
++    : policy_(policy), current_budget_(policy.slack_budget) {}
++
++void AdaptiveDeadlineController::UpdatePolicy(
++    const base::sequence_manager::DeadlinePolicy& policy) {
++  bool nominal_changed = (policy.nominal_deadline != policy_.nominal_deadline);
++  policy_ = policy;
++  if (policy_.legacy_priority == 0) {
++    current_budget_ = base::TimeDelta();
++    return;
++  }
++  if (nominal_changed) {
++    current_budget_ = std::clamp(policy_.nominal_deadline, policy_.min_deadline,
++                                 policy_.max_deadline);
++  }
++  policy_.slack_budget = current_budget_;
++  policy_.estimated_task_duration = ewma_execution_time_;
++}
++
++AdaptiveDeadlineController::CompletionDecision
++AdaptiveDeadlineController::RecordTaskExecution(base::TimeTicks enqueue_time,
++                                                base::TimeTicks start_time,
++                                                base::TimeTicks end_time) {
++  CompletionDecision decision;
++  decision.previous_budget = current_budget_;
++  decision.updated_budget = current_budget_;
++
++  base::TimeDelta exec_duration =
++      std::max(base::TimeDelta(), end_time - start_time);
++  if (!has_execution_sample_) {
++    ewma_execution_time_ = exec_duration;
++    has_execution_sample_ = true;
++  } else {
++    ewma_execution_time_ = base::Microseconds(
++        (ewma_execution_time_.InMicroseconds() * 3 +
++         exec_duration.InMicroseconds()) >>
++        2);
++  }
++  policy_.estimated_task_duration = ewma_execution_time_;
++
++  if (policy_.legacy_priority == 0) {
++    on_time_completion_count_++;
++    return decision;
++  }
++
++  base::TimeTicks sla_deadline = enqueue_time + policy_.nominal_deadline;
++
++  if (end_time > sla_deadline) {
++    decision.deadline_missed = true;
++    decision.lateness = end_time - sla_deadline;
++    deadline_miss_count_++;
++
++    base::TimeDelta capped_lateness =
++        std::min(decision.lateness, current_budget_);
++    base::TimeDelta shrunk =
++        (current_budget_ * 0.75) - (capped_lateness * 0.50);
++
++    base::TimeDelta feasible_floor =
++        std::max(policy_.min_deadline, ewma_execution_time_);
++    if (shrunk >= current_budget_ && current_budget_ > feasible_floor) {
++      shrunk = current_budget_ - base::Milliseconds(1);
++    }
++    current_budget_ =
++        std::clamp(shrunk, policy_.min_deadline, policy_.max_deadline);
++    policy_.slack_budget = current_budget_;
++    decision.updated_budget = current_budget_;
++    return decision;
++  }
++
++  base::TimeDelta slack = sla_deadline - end_time;
++  decision.remaining_slack = slack;
++
++  base::TimeDelta reference_budget =
++      policy_.nominal_deadline > base::TimeDelta() ? policy_.nominal_deadline
++                                                   : current_budget_;
++  double slack_ratio =
++      reference_budget > base::TimeDelta()
++          ? static_cast<double>(slack.InMicroseconds()) /
++                static_cast<double>(reference_budget.InMicroseconds())
++          : 0.0;
++
++  if (policy_.allow_early_deferral && slack_ratio >= 0.35 &&
++      slack >= base::Milliseconds(2)) {
++    early_completion_count_++;
++    decision.should_defer_queue = true;
++    base::TimeDelta raw_deferral =
++        std::max(base::Milliseconds(1), slack * 0.50);
++    if (exec_duration <= base::Milliseconds(2) &&
++        ewma_execution_time_ <= base::Milliseconds(2)) {
++      decision.deferral_delta = std::min(raw_deferral, base::Milliseconds(4));
++    } else {
++      decision.deferral_delta = raw_deferral;
++    }
++
++    const base::TimeDelta budget_ceiling =
++        policy_.allow_budget_relaxation_above_nominal ? policy_.max_deadline
++                                                      : policy_.nominal_deadline;
++    if (current_budget_ < budget_ceiling) {
++      base::TimeDelta expanded = current_budget_ + (slack * 0.20);
++      current_budget_ = std::min(budget_ceiling, expanded);
++      policy_.slack_budget = current_budget_;
++      decision.updated_budget = current_budget_;
++    }
++    return decision;
++  }
++
++  on_time_completion_count_++;
++  const base::TimeDelta budget_ceiling =
++      policy_.allow_budget_relaxation_above_nominal ? policy_.max_deadline
++                                                    : policy_.nominal_deadline;
++  if (current_budget_ < budget_ceiling) {
++    base::TimeDelta expanded = current_budget_ + (slack * 0.25);
++    current_budget_ = std::min(budget_ceiling, expanded);
++    policy_.slack_budget = current_budget_;
++    decision.updated_budget = current_budget_;
++  }
++  return decision;
++}
++
++}  // namespace blink::scheduler
+diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/adaptive_deadline_controller.h b/third_party/blink/renderer/platform/scheduler/main_thread/adaptive_deadline_controller.h
+new file mode 100644
+index 0000000000..db623ffb85
+--- /dev/null
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/adaptive_deadline_controller.h
+@@ -0,0 +1,63 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_SCHEDULER_MAIN_THREAD_ADAPTIVE_DEADLINE_CONTROLLER_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_SCHEDULER_MAIN_THREAD_ADAPTIVE_DEADLINE_CONTROLLER_H_
++
++#include <cstddef>
++
++#include "base/task/sequence_manager/deadline_policy.h"
++#include "base/time/time.h"
++#include "third_party/blink/renderer/platform/platform_export.h"
++
++namespace blink::scheduler {
++
++// Controls the adaptive deadline budget and post-execution feedback loop for a
++// MainThreadTaskQueue.
++class PLATFORM_EXPORT AdaptiveDeadlineController {
++ public:
++  struct CompletionDecision {
++    bool deadline_missed = false;
++    base::TimeDelta lateness;
++    base::TimeDelta remaining_slack;
++    bool should_defer_queue = false;
++    base::TimeDelta deferral_delta;
++    base::TimeDelta previous_budget;
++    base::TimeDelta updated_budget;
++  };
++
++  explicit AdaptiveDeadlineController(
++      base::sequence_manager::DeadlinePolicy policy =
++          base::sequence_manager::DeadlinePolicy());
++
++  void UpdatePolicy(const base::sequence_manager::DeadlinePolicy& policy);
++  const base::sequence_manager::DeadlinePolicy& policy() const {
++    return policy_;
++  }
++
++  base::TimeDelta GetNextDeadlineBudget() const { return current_budget_; }
++  base::TimeDelta ewma_execution_time() const { return ewma_execution_time_; }
++
++  CompletionDecision RecordTaskExecution(base::TimeTicks enqueue_time,
++                                         base::TimeTicks start_time,
++                                         base::TimeTicks end_time);
++
++  size_t deadline_miss_count() const { return deadline_miss_count_; }
++  size_t early_completion_count() const { return early_completion_count_; }
++  size_t on_time_completion_count() const { return on_time_completion_count_; }
++
++ private:
++  base::sequence_manager::DeadlinePolicy policy_;
++  base::TimeDelta current_budget_;
++  base::TimeDelta ewma_execution_time_ = base::Milliseconds(1);
++  bool has_execution_sample_ = false;
++
++  size_t deadline_miss_count_ = 0;
++  size_t early_completion_count_ = 0;
++  size_t on_time_completion_count_ = 0;
++};
++
++}  // namespace blink::scheduler
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_SCHEDULER_MAIN_THREAD_ADAPTIVE_DEADLINE_CONTROLLER_H_
+diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/agent_group_scheduler_impl.cc b/third_party/blink/renderer/platform/scheduler/main_thread/agent_group_scheduler_impl.cc
+index ad81e63dd6..7b6f8cba6d 100644
+--- a/third_party/blink/renderer/platform/scheduler/main_thread/agent_group_scheduler_impl.cc
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/agent_group_scheduler_impl.cc
+@@ -106,9 +106,18 @@ void AgentGroupSchedulerImpl::AddAgent(Agent* agent) {
+ }
+ 
+ void AgentGroupSchedulerImpl::PerformMicrotaskCheckpoint() {
++  if (agents_.empty()) {
++    return;
++  }
++  if (agents_.size() == 1) [[likely]] {
++    (*agents_.begin())->PerformMicrotaskCheckpoint();
++    return;
++  }
+   // This code is performance sensitive so we do not wish to allocate
+-  // memory, use an inline vector of 10.
+-  HeapVector<Member<Agent>, 10> agents;
++  // memory; use an inline capacity of 32 so multi-iframe benchmarks (such as
++  // Speedometer 3's 20 suite iframes prior to GC) do not overflow onto the
++  // Oilpan heap on every task completion.
++  HeapVector<Member<Agent>, 32> agents;
+   for (Agent* agent : agents_) {
+     agents.push_back(agent);
+   }
+diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc
+index 722fe8dfb6..64a8dbd81e 100644
+--- a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc
+@@ -11,7 +11,9 @@
+ #include <utility>
+ 
+ #include "base/check_op.h"
++#include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/logging.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/message_loop/message_pump.h"
+@@ -39,6 +41,7 @@
+ #include "components/performance_manager/scenario_api/performance_scenarios.h"
+ #include "components/viz/common/frame_sinks/begin_frame_args.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/switches.h"
+ #include "third_party/blink/public/common/input/web_input_event.h"
+ #include "third_party/blink/public/common/input/web_input_event_attribution.h"
+ #include "third_party/blink/public/common/input/web_mouse_wheel_event.h"
+@@ -250,6 +253,34 @@ MainThreadSchedulerImpl::MainThreadSchedulerImpl(
+     std::unique_ptr<base::sequence_manager::SequenceManager> sequence_manager)
+     : MainThreadSchedulerImpl(sequence_manager.get()) {
+   owned_sequence_manager_ = std::move(sequence_manager);
++#if BUILDFLAG(IS_WIN)
++  if (scheduling_settings_.scheduling_mode ==
++          base::sequence_manager::SchedulingMode::kAdaptiveDeadlineRtwq &&
++      main_thread_only().message_pump) {
++    rtwq_win_bridge_ = std::make_unique<base::sequence_manager::RtwqWinBridge>();
++    if (rtwq_win_bridge_->Initialize(scheduling_settings_.rtwq_config)) {
++      main_thread_only().message_pump->SetRtwqWinBridge(
++          rtwq_win_bridge_.get());
++    }
++    const auto status = rtwq_win_bridge_->GetStatus();
++    VLOG(1) << "BlinkScheduler mode=rtwq init=" << status.initialized
++            << " mmcss=" << status.mmcss_active
++            << " qid=" << status.work_queue_id
++            << " hires_timer=" << status.using_high_res_timer
++            << " pcore_pin=" << status.p_core_pinned
++            << " dl_mode=" << static_cast<int>(status.deadline_api_mode)
++            << " init_hr=0x" << std::hex << status.last_init_hr
++            << " mmcss_err=" << std::dec << status.last_mmcss_error;
++  } else if (scheduling_settings_.use_adaptive_deadline_scheduler) {
++    VLOG(1) << "BlinkScheduler mode=adaptive dynamic_budget="
++            << scheduling_settings_.adaptive_dynamic_budget
++            << " guard_ms=" << scheduling_settings_.adaptive_guard_ms
++            << " promo_ratio=" << scheduling_settings_.adaptive_promo_ratio;
++  } else {
++    VLOG(1) << "BlinkScheduler mode=legacy";
++  }
++#endif
++  MaybeUpdateThreadTypeLease();
+   MaybeSetBusyLoop();
+ }
+ 
+@@ -304,6 +335,22 @@ MainThreadSchedulerImpl::MainThreadSchedulerImpl(
+   MaybeUpdateThreadTypeLease();
+   helper_.AttachToCurrentThread();
+ 
++  if (scheduling_settings_.use_adaptive_deadline_scheduler) {
++    sequence_manager_->SetSchedulingMode(scheduling_settings_.scheduling_mode);
++    sequence_manager_->SetWorkBatchSize(64);
++    MaybeSetBusyLoop();
++    control_task_queue_->SetDeadlinePolicy(
++        base::sequence_manager::DeadlinePolicy::FromPriority(
++            static_cast<uint8_t>(TaskPriority::kControlPriority)));
++    helper_.DefaultMainThreadTaskQueue()->SetDeadlinePolicy(
++        ComputeDeadlinePolicy(helper_.DefaultMainThreadTaskQueue().get()));
++    idle_helper_queue_->SetDeadlinePolicy(
++        ComputeDeadlinePolicy(idle_helper_queue_.get()));
++    back_forward_cache_ipc_tracking_task_queue_->SetDeadlinePolicy(
++        ComputeDeadlinePolicy(
++            back_forward_cache_ipc_tracking_task_queue_.get()));
++  }
++
+   // Compositor task queue and default task queue should be managed by
+   // WebThreadScheduler. Control task queue should not.
+   task_runners_.emplace(helper_.DefaultMainThreadTaskQueue(), nullptr);
+@@ -415,6 +462,16 @@ MainThreadSchedulerImpl::~MainThreadSchedulerImpl() {
+   CHECK(main_thread_only().detached_task_queues.empty());
+   CHECK(!virtual_time_control_task_queue_);
+ 
++#if BUILDFLAG(IS_WIN)
++  if (rtwq_win_bridge_) {
++    if (main_thread_only().message_pump) {
++      main_thread_only().message_pump->SetRtwqWinBridge(nullptr);
++    }
++    rtwq_win_bridge_->Shutdown();
++    rtwq_win_bridge_.reset();
++  }
++#endif
++
+   if (base::FeatureList::IsEnabled(kInputHandlingModeFromPerformanceScenario) ||
+       base::FeatureList::IsEnabled(kLoadingModeFromPerformanceScenario)) {
+     if (auto performance_scenario_observer_list =
+@@ -432,12 +489,35 @@ void MainThreadSchedulerImpl::MaybeUpdateThreadTypeLease() {
+   // (to avoid contending with the compositor).
+   // 2. When default thread type is explicitly requested (e.g. by WebRTC being
+   // in use).
++  // When the adaptive deadline scheduler is active on a foreground renderer,
++  // elevate CrRendererMain to kAudioProcessing (THREAD_PRIORITY_HIGHEST, base
++  // priority 10 in a NORMAL_PRIORITY_CLASS renderer process) so helper thread
++  // wakeups (Chrome_ChildIOThread and Compositor at base priority 9) do not
++  // preempt CrRendererMain mid-quantum and force cross-core migrations.
+   if ((base::FeatureList::IsEnabled(kLowerPriorityForCompositorGestures) &&
+        main_thread_only().current_use_case == UseCase::kCompositorGesture) ||
+       default_thread_type_usage_count_ > 0) {
+     raise_thread_type_lease_ = std::nullopt;
+-  } else if (!raise_thread_type_lease_) {
+-    raise_thread_type_lease_.emplace(base::ThreadType::kPresentation);
++  } else {
++#if BUILDFLAG(IS_WIN)
++    if (rtwq_win_bridge_ && rtwq_win_bridge_->is_mmcss_active() &&
++        !main_thread_only().renderer_backgrounded) {
++      // Preserve Windows MMCSS priority boost instead of overwriting it with
++      // Win32 SetThreadPriority().
++      raise_thread_type_lease_ = std::nullopt;
++      return;
++    }
++#endif
++    const base::ThreadType target_thread_type =
++        (scheduling_settings_.use_adaptive_deadline_scheduler &&
++         owned_sequence_manager_ && !main_thread_only().renderer_backgrounded)
++            ? base::ThreadType::kRealtimeAudio
++            : base::ThreadType::kPresentation;
++    if (!raise_thread_type_lease_ ||
++        raise_thread_type_lease_->thread_type() != target_thread_type) {
++      raise_thread_type_lease_.reset();
++      raise_thread_type_lease_.emplace(target_thread_type);
++    }
+   }
+ }
+ 
+@@ -648,7 +728,57 @@ MainThreadSchedulerImpl::SchedulingSettings::SchedulingSettings()
+           base::FeatureList::IsEnabled(features::kDeferRendererTasksAfterInput)
+               ? std::optional<features::TaskDeferralPolicy>(
+                     features::kTaskDeferralPolicyParam.Get())
+-              : std::nullopt) {}
++              : std::nullopt),
++      scheduling_mode(GetBlinkSchedulerMode()),
++      use_adaptive_deadline_scheduler(
++          base::sequence_manager::IsAdaptiveDeadlineMode(scheduling_mode)),
++      adaptive_deadline_high_ms(use_adaptive_deadline_scheduler
++                                    ? kAdaptiveDeadlineHighMs.Get()
++                                    : 8),
++      adaptive_deadline_normal_ms(use_adaptive_deadline_scheduler
++                                      ? kAdaptiveDeadlineNormalMs.Get()
++                                      : 16),
++      adaptive_deadline_low_ms(use_adaptive_deadline_scheduler
++                                   ? kAdaptiveDeadlineLowMs.Get()
++                                   : 50) {
++  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd) {
++    return;
++  }
++  adaptive_dynamic_budget =
++      cmd->HasSwitch(switches::kBlinkAdaptiveDynamicBudget);
++  adaptive_relax_above_nominal =
++      cmd->HasSwitch(switches::kBlinkAdaptiveRelaxAboveNominal);
++  if (cmd->HasSwitch(switches::kBlinkAdaptiveGuardMs)) {
++    int parsed_guard = 17;
++    if (base::StringToInt(
++            cmd->GetSwitchValueASCII(switches::kBlinkAdaptiveGuardMs),
++            &parsed_guard) &&
++        parsed_guard >= 0) {
++      adaptive_guard_ms = parsed_guard;
++    }
++  }
++  if (cmd->HasSwitch(switches::kBlinkAdaptivePromoRatio)) {
++    double parsed_ratio = 0.25;
++    if (base::StringToDouble(
++            cmd->GetSwitchValueASCII(switches::kBlinkAdaptivePromoRatio),
++            &parsed_ratio)) {
++      adaptive_promo_ratio = std::clamp(parsed_ratio, 0.0, 1.0);
++    }
++  }
++#if BUILDFLAG(IS_WIN)
++  if (cmd->HasSwitch(switches::kBlinkRtwqMmcssClass)) {
++    rtwq_config.mmcss_class =
++        cmd->GetSwitchValueASCII(switches::kBlinkRtwqMmcssClass);
++  }
++  rtwq_config.use_private_work_queue =
++      cmd->HasSwitch(switches::kBlinkRtwqPrivateQueue);
++  rtwq_config.prefer_p_cores =
++      !cmd->HasSwitch(switches::kBlinkRtwqDisablePCorePin);
++  rtwq_config.enable_idle_deadline_hints =
++      !cmd->HasSwitch(switches::kBlinkRtwqDisableDeadlineHints);
++#endif
++}
+ 
+ MainThreadSchedulerImpl::AnyThread::~AnyThread() = default;
+ 
+@@ -717,6 +847,15 @@ void MainThreadSchedulerImpl::Shutdown() {
+   // from |idle_helper_| early-outs and doesn't do anything.
+   helper_.Shutdown();
+   idle_helper_.Shutdown();
++#if BUILDFLAG(IS_WIN)
++  if (rtwq_win_bridge_) {
++    if (main_thread_only().message_pump) {
++      main_thread_only().message_pump->SetRtwqWinBridge(nullptr);
++    }
++    rtwq_win_bridge_->Shutdown();
++    rtwq_win_bridge_.reset();
++  }
++#endif
+   main_thread_only().message_pump = nullptr;
+   sequence_manager_ = nullptr;
+   owned_sequence_manager_.reset();
+@@ -970,6 +1109,16 @@ void MainThreadSchedulerImpl::OnDetachTaskQueue(
+   // tasks have finished running.
+   task_runners_.erase(&task_queue);
+ 
++  if (scheduling_settings_.use_adaptive_deadline_scheduler) {
++    base::sequence_manager::DeadlinePolicy detach_policy =
++        base::sequence_manager::DeadlinePolicy::FromPriority(
++            static_cast<uint8_t>(TaskPriority::kLowPriority));
++    detach_policy.min_deadline = detach_policy.nominal_deadline;
++    detach_policy.max_deadline = detach_policy.nominal_deadline;
++    detach_policy.allow_early_deferral = false;
++    task_queue.SetDeadlinePolicy(detach_policy);
++  }
++
+   // Don't immediately shut down the task queue even if it's empty. Tasks can
+   // still be queued before this task ends, which some parts of blink depend on.
+   main_thread_only().detached_task_queues.insert(
+@@ -1036,14 +1185,18 @@ void MainThreadSchedulerImpl::DidCommitFrameToCompositor() {
+     return;
+ 
+   base::TimeTicks now(helper_.NowTicks());
+-  if (now < main_thread_only().estimated_next_frame_begin) {
++  if (now < main_thread_only().estimated_next_frame_begin &&
++      (!scheduling_settings_.use_adaptive_deadline_scheduler ||
++       idle_helper_queue_->HasTaskToRunImmediatelyOrReadyDelayedTask())) {
+     // TODO(crbug.com/394906646): The main thread can be hosting multiple
+     // widgets producing frames at the same time (e.g. multiple monitors). We
+-    // should account for this when setting the idle period duration rather than
+-    // using the most recent value, in case this is running at a different rate.
++    // should account for this when setting the idle period duration rather
++    // than using the most recent value, in case this is running at a
++    // different rate.
+     //
+-    // TODO(rmcilroy): Consider reducing the idle period based on the runtime of
+-    // the next pending delayed tasks (as currently done in for long idle times)
++    // TODO(rmcilroy): Consider reducing the idle period based on the runtime
++    // of the next pending delayed tasks (as currently done in for long idle
++    // times)
+     idle_helper_.StartShortIdlePeriod(
+         now, main_thread_only().estimated_next_frame_begin);
+   }
+@@ -1093,7 +1246,10 @@ void MainThreadSchedulerImpl::BeginMainFrameNotExpectedUntil(
+     //
+     // TODO(rmcilroy): Consider reducing the idle period based on the runtime of
+     // the next pending delayed tasks (as currently done in for long idle times)
+-    idle_helper_.StartShortIdlePeriod(now, time);
++    if (!scheduling_settings_.use_adaptive_deadline_scheduler ||
++        idle_helper_queue_->HasTaskToRunImmediatelyOrReadyDelayedTask()) {
++      idle_helper_.StartShortIdlePeriod(now, time);
++    }
+     performance_helper_.Check(time);
+   }
+ }
+@@ -1158,6 +1314,11 @@ void MainThreadSchedulerImpl::SetRendererBackgrounded(bool backgrounded) {
+ 
+   main_thread_only().renderer_backgrounded = backgrounded;
+   internal::ProcessState::Get()->is_process_backgrounded = backgrounded;
++#if BUILDFLAG(IS_WIN)
++  if (rtwq_win_bridge_) {
++    rtwq_win_bridge_->SetForeground(!backgrounded);
++  }
++#endif
+ 
+   base::TimeTicks now = NowTicks();
+   main_thread_only().background_status_changed_at = now;
+@@ -1268,6 +1429,15 @@ void MainThreadSchedulerImpl::PerformMicrotaskCheckpoint() {
+   if (isolate())
+     EventLoop::PerformIsolateGlobalMicrotasksCheckpoint(isolate());
+ 
++  if (main_thread_only().agent_group_schedulers->empty()) {
++    return;
++  }
++  if (main_thread_only().agent_group_schedulers->size() == 1) [[likely]] {
++    (*main_thread_only().agent_group_schedulers->begin())
++        ->PerformMicrotaskCheckpoint();
++    return;
++  }
++
+   // Perform a microtask checkpoint for each AgentSchedulingGroup. This
+   // really should only be the ones that are not frozen but AgentSchedulingGroup
+   // does not have that concept yet.
+@@ -2389,6 +2559,29 @@ base::TimeTicks MainThreadSchedulerImpl::MonotonicallyIncreasingVirtualTime() {
+ 
+ void MainThreadSchedulerImpl::BeginAgentGroupSchedulerScope(
+     AgentGroupScheduler* next_agent_group_scheduler) {
++  if (scheduling_settings_.use_adaptive_deadline_scheduler &&
++      !main_thread_only().in_top_level_agent_group_scope &&
++      main_thread_only().agent_group_scheduler_scope_stack.empty() &&
++      !TRACE_EVENT_CATEGORY_ENABLED(
++          TRACE_DISABLED_BY_DEFAULT("renderer.scheduler"))) [[likely]] {
++    main_thread_only().in_top_level_agent_group_scope = true;
++    current_agent_group_scheduler_ = next_agent_group_scheduler;
++    if (scheduling_settings().mbi_override_task_runner_handle) {
++      scoped_refptr<base::SingleThreadTaskRunner> next_task_runner =
++          next_agent_group_scheduler
++              ? next_agent_group_scheduler->DefaultTaskRunner()
++              : helper_.DefaultTaskRunner();
++      if (next_task_runner !=
++          base::SingleThreadTaskRunner::GetCurrentDefault()) {
++        main_thread_only().top_level_task_runner_handle_override.emplace(
++            std::move(next_task_runner),
++            base::SingleThreadTaskRunner::CurrentDefaultHandle::
++                MayAlreadyExist{});
++      }
++    }
++    return;
++  }
++
+   scoped_refptr<base::SingleThreadTaskRunner> next_task_runner;
+   const char* trace_event_scope_name;
+   void* trace_event_scope_id;
+@@ -2437,8 +2630,9 @@ void MainThreadSchedulerImpl::BeginAgentGroupSchedulerScope(
+     single_thread_task_runner_current_handle_override =
+         std::unique_ptr<base::SingleThreadTaskRunner::CurrentDefaultHandle>(
+             new base::SingleThreadTaskRunner::CurrentDefaultHandle(
+-                next_task_runner, base::SingleThreadTaskRunner::
+-                                      CurrentDefaultHandle::MayAlreadyExist{}));
++                next_task_runner,
++                base::SingleThreadTaskRunner::CurrentDefaultHandle::
++                    MayAlreadyExist{}));
+   }
+ 
+   main_thread_only().agent_group_scheduler_scope_stack.emplace_back(
+@@ -2450,6 +2644,14 @@ void MainThreadSchedulerImpl::BeginAgentGroupSchedulerScope(
+ }
+ 
+ void MainThreadSchedulerImpl::EndAgentGroupSchedulerScope() {
++  if (main_thread_only().agent_group_scheduler_scope_stack.empty()) [[likely]] {
++    DCHECK(main_thread_only().in_top_level_agent_group_scope);
++    main_thread_only().top_level_task_runner_handle_override.reset();
++    current_agent_group_scheduler_ = nullptr;
++    main_thread_only().in_top_level_agent_group_scope = false;
++    return;
++  }
++
+   AgentGroupSchedulerScope& agent_group_scheduler_scope =
+       main_thread_only().agent_group_scheduler_scope_stack.back();
+ 
+@@ -2593,7 +2795,13 @@ void MainThreadSchedulerImpl::OnTaskStarted(
+                                         : nullptr);
+   }
+ 
++#if DCHECK_IS_ON()
+   main_thread_only().running_queues.push(queue);
++#else
++  if (!scheduling_settings_.use_adaptive_deadline_scheduler) {
++    main_thread_only().running_queues.push(queue);
++  }
++#endif
+   if (helper_.IsInNestedRunloop())
+     return;
+ 
+@@ -2613,7 +2821,14 @@ void MainThreadSchedulerImpl::OnTaskCompleted(
+   TRACE_EVENT("renderer.scheduler", "BlinkScheduler_OnTaskCompleted");
+ 
+   // Microtasks may detach the task queue and invalidate |queue|.
+-  PerformMicrotaskCheckpoint();
++  if (!scheduling_settings_.use_adaptive_deadline_scheduler || !queue ||
++      (queue->queue_type() != MainThreadTaskQueue::QueueType::kControl &&
++       queue->queue_type() != MainThreadTaskQueue::QueueType::kV8UserVisible &&
++       queue->queue_type() != MainThreadTaskQueue::QueueType::kV8BestEffort &&
++       queue->queue_type() !=
++           MainThreadTaskQueue::QueueType::kIPCTrackingForCachedPages)) {
++    PerformMicrotaskCheckpoint();
++  }
+ 
+   task_timing->RecordTaskEnd(lazy_now);
+ 
+@@ -2623,7 +2838,13 @@ void MainThreadSchedulerImpl::OnTaskCompleted(
+          main_thread_only().running_queues.top().get() == queue.get());
+   if (task_timing->has_wall_time() && queue && queue->GetFrameScheduler())
+     queue->GetFrameScheduler()->AddTaskTime(task_timing->wall_duration());
++#if DCHECK_IS_ON()
+   main_thread_only().running_queues.pop();
++#else
++  if (!scheduling_settings_.use_adaptive_deadline_scheduler) {
++    main_thread_only().running_queues.pop();
++  }
++#endif
+ 
+   // Note: Thread time is already subsampled in sequence manager by a factor of
+   // |kTaskSamplingRateForRecordingCPUTime|. So renderer main can piggy back on
+@@ -2645,6 +2866,45 @@ void MainThreadSchedulerImpl::OnTaskCompleted(
+     if (FrameSchedulerImpl* frame_scheduler = queue->GetFrameScheduler()) {
+       frame_scheduler->OnTaskCompleted(task_timing);
+     }
++
++    if (scheduling_settings().use_adaptive_deadline_scheduler &&
++        task_timing->has_wall_time()) {
++      auto& controller = queue->deadline_controller();
++      // Fast-path for queues using fixed-band EDF policies without early
++      // deferral.
++      if (controller.policy().allow_early_deferral ||
++          controller.policy().min_deadline < controller.policy().max_deadline) {
++        const base::TimeDelta wall_duration = task_timing->wall_duration();
++        if (controller.policy().allow_early_deferral ||
++            wall_duration > controller.policy().nominal_deadline ||
++            controller.policy().slack_budget !=
++                controller.policy().nominal_deadline) {
++          base::TimeTicks enqueue_time = !task.queue_time.is_null()
++                                             ? task.queue_time
++                                             : task_timing->start_time();
++          if (!task.delayed_run_time.is_null()) {
++            enqueue_time = task.delayed_run_time;
++          }
++
++          auto decision = controller.RecordTaskExecution(
++              enqueue_time, task_timing->start_time(), task_timing->end_time());
++          if (TaskQueue* tq = queue->GetTaskQueue()) {
++            if (decision.updated_budget != decision.previous_budget) {
++              tq->SetDeadlinePolicy(controller.policy());
++            }
++            if (controller.policy().allow_early_deferral) {
++              if (decision.should_defer_queue &&
++                  tq->HasOtherRunnableWorkQueues()) {
++                tq->DeferQueueUntil(task_timing->end_time() +
++                                    decision.deferral_delta);
++              } else {
++                tq->ClearDeferral();
++              }
++            }
++          }
++        }
++      }
++    }
+   }
+ 
+   // TODO(altimin): Per-page metrics should also be considered.
+@@ -2692,6 +2952,126 @@ TaskPriority MainThreadSchedulerImpl::ComputePriority(
+   }
+ }
+ 
++base::sequence_manager::DeadlinePolicy
++MainThreadSchedulerImpl::ComputeDeadlinePolicy(
++    MainThreadTaskQueue* task_queue) const {
++  DCHECK(task_queue);
++  if (task_queue->queue_type() == MainThreadTaskQueue::QueueType::kControl) {
++    return base::sequence_manager::DeadlinePolicy::FromPriority(
++        static_cast<uint8_t>(TaskPriority::kControlPriority));
++  }
++  TaskPriority priority = ComputePriority(task_queue);
++  const base::sequence_manager::DeadlinePolicy default_band =
++      base::sequence_manager::DeadlinePolicy::FromPriority(
++          static_cast<uint8_t>(priority));
++  base::sequence_manager::DeadlinePolicy policy = default_band;
++
++  if ((priority == TaskPriority::kHighPriority ||
++       priority == TaskPriority::kHighPriorityContinuation) &&
++      scheduling_settings_.adaptive_deadline_high_ms != 8) {
++    policy.nominal_deadline =
++        base::Milliseconds(scheduling_settings_.adaptive_deadline_high_ms);
++    policy.slack_budget = policy.nominal_deadline;
++  } else if ((priority == TaskPriority::kNormalPriority ||
++              priority == TaskPriority::kNormalPriorityContinuation) &&
++             scheduling_settings_.adaptive_deadline_normal_ms != 16) {
++    policy.nominal_deadline =
++        base::Milliseconds(scheduling_settings_.adaptive_deadline_normal_ms);
++    policy.slack_budget = policy.nominal_deadline;
++  } else if ((priority == TaskPriority::kLowPriority ||
++              priority == TaskPriority::kLowPriorityContinuation) &&
++             scheduling_settings_.adaptive_deadline_low_ms != 50) {
++    policy.nominal_deadline =
++        base::Milliseconds(scheduling_settings_.adaptive_deadline_low_ms);
++    policy.slack_budget = policy.nominal_deadline;
++  }
++
++  using PrioritisationType =
++      MainThreadTaskQueue::QueueTraits::PrioritisationType;
++  if (task_queue->GetPrioritisationType() == PrioritisationType::kInput ||
++      task_queue->queue_type() == MainThreadTaskQueue::QueueType::kInput) {
++    policy.nominal_deadline = base::Milliseconds(2);
++    policy.slack_budget = base::Milliseconds(2);
++  } else if (task_queue->GetPrioritisationType() ==
++                 PrioritisationType::kCompositor ||
++             task_queue->queue_type() ==
++                 MainThreadTaskQueue::QueueType::kCompositor) {
++    if (priority < TaskPriority::kNormalPriority) {
++      policy.nominal_deadline = base::TimeDelta();
++      policy.slack_budget = base::TimeDelta();
++    } else if (priority == TaskPriority::kNormalPriority) {
++      policy.nominal_deadline = base::Milliseconds(1);
++      policy.slack_budget = base::Milliseconds(1);
++    }
++  } else if (task_queue->queue_type() == MainThreadTaskQueue::QueueType::kV8) {
++    // Postpone V8 incremental marking and Oilpan sweeping steps behind active
++    // frame timers (8ms) and renderer IPCs (16ms) so GC time-slices execute in
++    // natural inter-step idle gaps rather than preempting setTimeout(0) after
++    // a long (20-40ms) synchronous DOM mutation + BeginMainFrame phase.
++    policy.nominal_deadline = base::Milliseconds(64);
++    policy.slack_budget = base::Milliseconds(64);
++  } else if (task_queue->queue_type() ==
++             MainThreadTaskQueue::QueueType::kV8UserVisible) {
++    policy.nominal_deadline = base::Milliseconds(120);
++    policy.slack_budget = base::Milliseconds(120);
++  } else if (priority == TaskPriority::kNormalPriority ||
++             priority == TaskPriority::kNormalPriorityContinuation) {
++    // Sub-prioritize kNormalPriority queues by deadline so active frame
++    // JS/DOM/timer/loading callbacks (e.g. setTimeout(0) after BeginMainFrame)
++    // share an identical 8ms budget for timer queues (preserving causal FIFO
++    // task_order across frames) while immediate/loading tasks in child workload
++    // subframes get 6ms and renderer-wide housekeeping gets 16ms.
++    if (FrameSchedulerImpl* frame_scheduler = task_queue->GetFrameScheduler()) {
++      const auto qtype = task_queue->queue_type();
++      if (frame_scheduler->GetFrameType() ==
++              FrameScheduler::FrameType::kMainFrame &&
++          (qtype == MainThreadTaskQueue::QueueType::kFrameThrottleable ||
++           qtype == MainThreadTaskQueue::QueueType::kFrameLoading ||
++           qtype == MainThreadTaskQueue::QueueType::kFrameLoadingControl)) {
++        policy.nominal_deadline = base::Milliseconds(4);
++        policy.slack_budget = base::Milliseconds(4);
++      } else if (frame_scheduler->GetFrameType() ==
++                     FrameScheduler::FrameType::kSubframe &&
++                 qtype != MainThreadTaskQueue::QueueType::kFrameThrottleable &&
++                 qtype != MainThreadTaskQueue::QueueType::kFramePausable) {
++        policy.nominal_deadline = base::Milliseconds(6);
++        policy.slack_budget = base::Milliseconds(6);
++      } else {
++        policy.nominal_deadline = base::Milliseconds(8);
++        policy.slack_budget = base::Milliseconds(8);
++      }
++    } else {
++      policy.nominal_deadline = base::Milliseconds(16);
++      policy.slack_budget = base::Milliseconds(16);
++    }
++  }
++  policy.admission_guard_floor =
++      base::Milliseconds(scheduling_settings_.adaptive_guard_ms);
++  policy.approaching_threshold_ratio =
++      scheduling_settings_.adaptive_promo_ratio;
++  policy.allow_budget_relaxation_above_nominal =
++      scheduling_settings_.adaptive_relax_above_nominal;
++
++  if (!scheduling_settings_.adaptive_dynamic_budget) {
++    policy.min_deadline = policy.nominal_deadline;
++    policy.max_deadline = policy.nominal_deadline;
++    policy.allow_early_deferral = false;
++  } else {
++    if (policy.nominal_deadline.is_zero()) {
++      policy.min_deadline = base::TimeDelta();
++      policy.max_deadline = base::Milliseconds(1);
++    } else {
++      policy.min_deadline =
++          std::min(default_band.min_deadline, policy.nominal_deadline);
++      policy.max_deadline =
++          std::max(default_band.max_deadline, policy.nominal_deadline);
++    }
++  }
++  policy.estimated_task_duration =
++      task_queue->deadline_controller().ewma_execution_time();
++  return policy;
++}
++
+ void MainThreadSchedulerImpl::AddTaskTimeObserver(
+     TaskTimeObserver* task_time_observer) {
+   helper_.AddTaskTimeObserver(task_time_observer);
+@@ -3056,15 +3436,21 @@ void MainThreadSchedulerImpl::OnWidgetSchedulerWillShutdown(
+ 
+ void MainThreadSchedulerImpl::MaybeSetBusyLoop() {
+   // Offset the additional power consumption of busy-looping by only enabling
+-  // this on devices with 120Hz displays.
+-  if (!::features::IsEligibleForThrottleMainFrameTo60Hz() ||
+-      !base::FeatureList::IsEnabled(kBusyLoopOnRendererMain)) {
++  // this on devices with 120Hz displays, or when the adaptive deadline
++  // scheduler is active on foreground renderers to eliminate sub-2ms kernel
++  // sleep/wake context switches and cross-core migrations between sync tasks,
++  // BeginMainFrame IPCs, and setTimeout(0) callbacks.
++  if (!scheduling_settings_.use_adaptive_deadline_scheduler &&
++      (!::features::IsEligibleForThrottleMainFrameTo60Hz() ||
++       !base::FeatureList::IsEnabled(kBusyLoopOnRendererMain))) {
+     return;
+   }
+ 
+   float& busy_loop_scale_factor = main_thread_only().busy_loop_scale_factor;
+   if (main_thread_only().renderer_backgrounded) {
+     busy_loop_scale_factor = 0.f;
++  } else if (scheduling_settings_.use_adaptive_deadline_scheduler) {
++    busy_loop_scale_factor = 0.25f;
+   } else if (main_thread_only().blocking_input_expected_soon ||
+              main_thread_only().current_use_case != UseCase::kNone) {
+     if (main_thread_only().current_use_case == UseCase::kCompositorGesture &&
+@@ -3081,6 +3467,7 @@ void MainThreadSchedulerImpl::MaybeSetBusyLoop() {
+   // `last_committed_load_time` are used to avoid adding calls to
+   // TimeTicks::Now() in the path of all tasks.
+   if (busy_loop_scale_factor != 0.f &&
++      !scheduling_settings_.use_adaptive_deadline_scheduler &&
+       !main_thread_only().last_committed_load_time.is_null()) {
+     if (NowTicks() - main_thread_only().last_committed_load_time <
+         kBusyLoopAggressiveTime) {
+diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h
+index 62dbd1bc6d..9d4d232d86 100644
+--- a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h
+@@ -23,6 +23,9 @@
+ #include "base/synchronization/lock.h"
+ #include "base/task/sequence_manager/task_queue.h"
+ #include "base/task/sequence_manager/task_time_observer.h"
++#if BUILDFLAG(IS_WIN)
++#include "base/task/sequence_manager/rtwq_win_bridge.h"
++#endif
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+@@ -164,6 +167,22 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
+     // std::nullopt.
+     std::optional<features::TaskDeferralPolicy>
+         discrete_input_task_deferral_policy;
++
++    // Selected scheduler mode (`kLegacyPriority`, `kAdaptiveDeadline`, or
++    // `kAdaptiveDeadlineRtwq`) and tuning parameters from CLI/features.
++    base::sequence_manager::SchedulingMode scheduling_mode =
++        base::sequence_manager::SchedulingMode::kLegacyPriority;
++    bool use_adaptive_deadline_scheduler = false;
++    int adaptive_deadline_high_ms = 8;
++    int adaptive_deadline_normal_ms = 16;
++    int adaptive_deadline_low_ms = 50;
++    bool adaptive_dynamic_budget = false;
++    int adaptive_guard_ms = 17;
++    double adaptive_promo_ratio = 0.25;
++    bool adaptive_relax_above_nominal = false;
++#if BUILDFLAG(IS_WIN)
++    base::sequence_manager::RtwqBridgeConfig rtwq_config;
++#endif
+   };
+ 
+   static const char* RAILModeToString(RAILMode rail_mode);
+@@ -326,6 +345,8 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
+   // Note that the main's thread policy should be upto date to compute
+   // the correct priority.
+   TaskPriority ComputePriority(MainThreadTaskQueue* task_queue) const;
++  base::sequence_manager::DeadlinePolicy ComputeDeadlinePolicy(
++      MainThreadTaskQueue* task_queue) const;
+ 
+   // Test helpers.
+   MainThreadSchedulerHelper* GetSchedulerHelperForTesting();
+@@ -796,7 +817,10 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
+     // the last frame.
+     base::TimeDelta rendering_blocking_duration_since_last_frame;
+ 
+-    Vector<AgentGroupSchedulerScope> agent_group_scheduler_scope_stack;
++    Vector<AgentGroupSchedulerScope, 2> agent_group_scheduler_scope_stack;
++    std::optional<base::SingleThreadTaskRunner::CurrentDefaultHandle>
++        top_level_task_runner_handle_override;
++    bool in_top_level_agent_group_scope = false;
+ 
+     Persistent<GCedHeapHashSet<WeakMember<AgentGroupSchedulerImpl>>>
+         agent_group_schedulers;
+@@ -902,6 +926,10 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
+       raise_thread_type_lease_;
+   size_t default_thread_type_usage_count_ = 0;
+ 
++#if BUILDFLAG(IS_WIN)
++  std::unique_ptr<base::sequence_manager::RtwqWinBridge> rtwq_win_bridge_;
++#endif
++
+   // This is accessed from both the main and IO (IPC) threads. It's incremented
+   // when an urgent IPC task is posted and decremented when that IPC task runs
+   // (or doesn't, e.g. if the interface is closed). This gets checked at the end
+diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_task_queue.cc b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_task_queue.cc
+index 02a1709414..6886a58b69 100644
+--- a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_task_queue.cc
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_task_queue.cc
+@@ -284,6 +284,26 @@ void MainThreadTaskQueue::SetWakeUpBudgetPool(
+   wake_up_budget_pool_ = wake_up_budget_pool;
+ }
+ 
++void MainThreadTaskQueue::SetQueuePriority(TaskPriority priority) {
++  if (priority == GetQueuePriority()) {
++    return;
++  }
++  task_queue_->SetQueuePriority(priority);
++  if (main_thread_scheduler_ &&
++      main_thread_scheduler_->scheduling_settings()
++          .use_adaptive_deadline_scheduler) {
++    SetDeadlinePolicy(main_thread_scheduler_->ComputeDeadlinePolicy(this));
++  }
++}
++
++void MainThreadTaskQueue::SetDeadlinePolicy(
++    const base::sequence_manager::DeadlinePolicy& policy) {
++  deadline_controller_.UpdatePolicy(policy);
++  if (task_queue_) {
++    task_queue_->SetDeadlinePolicy(deadline_controller_.policy());
++  }
++}
++
+ void MainThreadTaskQueue::WriteIntoTrace(perfetto::TracedValue context) const {
+   auto dict = std::move(context).WriteDictionary();
+   dict.Add("type", queue_type_);
+diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_task_queue.h b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_task_queue.h
+index b5c3f86f73..ab4f448be9 100644
+--- a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_task_queue.h
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_task_queue.h
+@@ -22,6 +22,7 @@
+ #include "third_party/blink/renderer/platform/scheduler/common/task_priority.h"
+ #include "third_party/blink/renderer/platform/scheduler/common/throttling/budget_pool.h"
+ #include "third_party/blink/renderer/platform/scheduler/common/throttling/task_queue_throttler.h"
++#include "third_party/blink/renderer/platform/scheduler/main_thread/adaptive_deadline_controller.h"
+ #include "third_party/blink/renderer/platform/scheduler/main_thread/agent_group_scheduler_impl.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/frame_scheduler.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/web_scheduling_priority.h"
+@@ -526,14 +527,21 @@ class PLATFORM_EXPORT MainThreadTaskQueue
+   void SetWakeUpBudgetPool(WakeUpBudgetPool* wake_up_budget_pool);
+   WakeUpBudgetPool* GetWakeUpBudgetPool() const { return wake_up_budget_pool_; }
+ 
+-  void SetQueuePriority(TaskPriority priority) {
+-    task_queue_->SetQueuePriority(priority);
+-  }
++  void SetQueuePriority(TaskPriority priority);
+ 
+   TaskPriority GetQueuePriority() const {
+     return static_cast<TaskPriority>(task_queue_->GetQueuePriority());
+   }
+ 
++  void SetDeadlinePolicy(const base::sequence_manager::DeadlinePolicy& policy);
++
++  AdaptiveDeadlineController& deadline_controller() {
++    return deadline_controller_;
++  }
++  const AdaptiveDeadlineController& deadline_controller() const {
++    return deadline_controller_;
++  }
++
+   bool IsQueueEnabled() const { return task_queue_->IsQueueEnabled(); }
+   bool IsEmpty() const { return task_queue_->IsEmpty(); }
+ 
+@@ -609,6 +617,8 @@ class PLATFORM_EXPORT MainThreadTaskQueue
+   std::unique_ptr<TaskQueue::OnTaskPostedCallbackHandle>
+       on_ipc_task_posted_callback_handle_;
+ 
++  AdaptiveDeadlineController deadline_controller_;
++
+   base::WeakPtrFactory<MainThreadTaskQueue> weak_ptr_factory_{this};
+ };
+ 

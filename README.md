@@ -1,0 +1,82 @@
+# Chromium Unified Adaptive Deadline & Windows RTWQ Scheduler (`v1-baseline`)
+
+A reproducible cumulative patch set and benchmark harness integrating three Blink main-thread schedulers into a single official PGO + ThinLTO Chromium binary selected at runtime via `--blink-scheduler-mode`:
+
+1. **`legacy`** — Stock Chromium priority-based `TaskQueueSelector` and `MessagePumpDefault`.
+2. **`adaptive`** — Adaptive Deadline-Based Scheduler (`ADBS`): unified EDF `SequenceManager` scheduling with configurable admission guard (`admission_guard_floor`), dynamic urgency promotion (`approaching_threshold_ratio`), budget relaxation, and optional dynamic EWMA contraction/deferral.
+3. **`rtwq`** — `adaptive` EDF core paired with `base::sequence_manager::RtwqWinBridge` (dynamic `RTWorkQ.dll` + `Avrt.dll`, MMCSS `Pro Audio` priority protection, hybrid P-core `SetThreadSelectedCpuSets` pinning on foreground renderers, high-resolution waitable timers + `RtwqPutWaitingWorkItem`, and idle-only `RtwqSetDeadline2` hints — all working inside the Windows renderer sandbox).
+
+---
+
+## Base Chromium Revision & Verification
+
+- **Base Commit:** `e67f4ba268d8ab51eec526dd7e1a7b09a4ffd1b1` (`[Actor] Preserve active tab selection across background detachment`, Chromium `161.0.8196.0`)
+- **Build Configuration:** `is_official_build = true`, `chrome_pgo_phase = 2`, `use_thin_lto = true`, `thin_lto_enable_optimizations = true` ([`configs/args.release_pgo.gn`](configs/args.release_pgo.gn))
+- **Unit Tests (`out\Release_Test`):**
+  - `base_unittests.exe --gtest_filter="*SequenceManager*:*TaskQueue*:*Deadline*:*Rtwq*:*MessagePumpDefault*"`: **418 / 418 PASSED**
+  - `blink_platform_unittests.exe --gtest_filter="*MainThreadScheduler*:*AdaptiveDeadline*"`: **120 / 120 PASSED**
+
+---
+
+## Baseline Speedometer 3.1 Results (`v1-baseline`)
+
+Measured on **Intel Core Ultra 7 268V (Lunar Lake, 4 P-cores + 4 LPE-cores)**, Windows 11 26H2, 10 iterations per mode using [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py):
+
+### Uncontended ([`benchmarks/results/speedometer3_abc_uncontended.json`](benchmarks/results/speedometer3_abc_uncontended.json))
+
+| Mode | Mean | Warm Mean (iters 2–10) | Median | Max | Delta vs. `legacy` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `legacy` | 31.19 | 32.04 | 32.91 | 33.46 | baseline |
+| `adaptive` | 33.55 | 34.48 | 34.44 | 34.97 | **+7.57%** |
+| `rtwq` | 33.25 | 34.22 | 34.58 | 35.10 | **+6.60%** |
+
+### Contended — 6 Background CPU-Burn Processes, Order-Balanced ABC + CBA
+
+To cancel Lunar Lake PL2 → PL1 thermal throttling across a 30-iteration run, contention was measured in both forward (`legacy -> adaptive -> rtwq`) and reversed (`rtwq -> adaptive -> legacy`) orders:
+
+| Mode | ABC Mean ([unreversed](benchmarks/results/speedometer3_abc_contended.json)) | CBA Mean ([reversed](benchmarks/results/speedometer3_abc_contended_reversed.json)) | Balanced Mean | Delta vs. `legacy` |
+| :--- | :---: | :---: | :---: | :---: |
+| `legacy` | 23.66 | 18.54 | **21.10** | baseline |
+| `adaptive` | 20.22 | 19.82 | **20.02** | -5.12% |
+| `rtwq` | 20.31 | 27.83 | **24.07** | **+14.08%** |
+
+---
+
+## Repository Layout
+
+| Path | Purpose |
+| :--- | :--- |
+| [`patches/unified_adbs_rtwq_scheduler.patch`](patches/unified_adbs_rtwq_scheduler.patch) | Clean cumulative Chromium scheduler patch (39 files: 33 modified + 6 new) |
+| [`patches/win_sdk_26100_compat.patch`](patches/win_sdk_26100_compat.patch) | Optional compatibility patch when building with Windows SDK `10.0.26100.0` on VS 2026 |
+| [`configs/args.release_pgo.gn`](configs/args.release_pgo.gn) | Official PGO + ThinLTO GN build arguments |
+| [`configs/.gclient.example`](configs/.gclient.example) | Example `.gclient` enabling `checkout_pgo_profiles = True` |
+| [`scripts/apply_patches.ps1`](scripts/apply_patches.ps1) | PowerShell 5.1 helper to create the branch and apply patches cleanly |
+| [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py) | Automated 3-way A/B/C Speedometer 3.1 runner (optional CPU contention noise pool) |
+| [`benchmarks/results/`](benchmarks/results/) | Captured `v1-baseline` JSON results |
+| [`REPRODUCE.md`](REPRODUCE.md) | Full build, flag reference, and reproduction instructions |
+
+---
+
+## Quick Start
+
+```powershell
+# 1. Apply the unified scheduler patch to your Chromium src checkout
+.\scripts\apply_patches.ps1 -ChromiumSrc "C:\path\to\chromium\src"
+
+# 2. Copy build configuration and generate Ninja files
+Copy-Item .\configs\args.release_pgo.gn C:\path\to\chromium\src\out\Release_PGO\args.gn
+cd C:\path\to\chromium\src
+gn gen out\Release_PGO
+autoninja -C out\Release_PGO chrome
+
+# 3. Run the 3-way benchmark (add --extra-flags "--disable-field-trial-config" to disable unshipped trials)
+python3.bat .\benchmarks\run_speedometer_abc.py --chrome-exe C:\path\to\chromium\src\out\Release_PGO\chrome.exe --speedometer-dir C:\path\to\chromium\src\third_party\speedometer\v3.1
+```
+
+See [`REPRODUCE.md`](REPRODUCE.md) for all tuning flags and manual PowerShell launch commands.
+
+---
+
+## License
+
+Patches and build scripts targeting Chromium follow Chromium's [BSD-3-Clause license](https://chromium.googlesource.com/chromium/src/+/main/LICENSE).

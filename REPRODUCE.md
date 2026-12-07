@@ -1,0 +1,147 @@
+# Unified 3-Mode Blink Scheduler (`legacy` / `adaptive` / `rtwq`) — Build & Reproduction Guide
+
+This repository packages a cumulative patch set and benchmark harness to build a single official PGO + ThinLTO Chromium binary (`src\out\Release_PGO\chrome.exe`) integrating all three Blink scheduler modes behind command-line flags:
+
+1. **`legacy` (Baseline Blink Scheduler)**: Stock Chromium priority-based `TaskQueueSelector` and `MessagePumpDefault`.
+2. **`adaptive` (Upgraded Adaptive Deadline Scheduler)**: `SequenceManager` unified EDF scheduler with configurable `admission_guard_floor`, dynamic `approaching_threshold_ratio`, `allow_budget_relaxation_above_nominal`, and optional dynamic EWMA budget contraction/deferral.
+3. **`rtwq` (Adaptive Deadline + Windows RTWQ/MMCSS OS Bridge)**: Mode 2's EDF core combined with `base::sequence_manager::RtwqWinBridge` (dynamic `RTWorkQ.dll` + `Avrt.dll`, MMCSS `Pro Audio` priority protection, hybrid P-core `CpuSet` pinning on foreground renderers, high-resolution waitable timers + `RtwqPutWaitingWorkItem`, and idle-only `RtwqSetDeadline2` hints).
+
+---
+
+## 1. Base Chromium Revision & Files Included
+
+- **Base Tip-of-Tree Commit**: `e67f4ba268d8ab51eec526dd7e1a7b09a4ffd1b1` (`[Actor] Preserve active tab selection across background detachment`, Chromium `161.0.8196.0`)
+- **Cumulative Scheduler Patch**: [`patches/unified_adbs_rtwq_scheduler.patch`](patches/unified_adbs_rtwq_scheduler.patch) (`39` files: `33` modified + `6` new; `2,984` insertions / `53` deletions)
+- **Optional Local SDK Patch**: [`patches/win_sdk_26100_compat.patch`](patches/win_sdk_26100_compat.patch) (`4` files allowing builds with Windows SDK `10.0.26100.0` instead of `10.0.28000.0` under VS 2026)
+- **GN Build Config**: [`configs/args.release_pgo.gn`](configs/args.release_pgo.gn)
+- **3-Way Benchmark Harness**: [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py)
+
+---
+
+## 2. Applying the Cumulative Patch
+
+Place [`configs/.gclient.example`](configs/.gclient.example) as `.gclient` in your Chromium workspace root (enables `"checkout_pgo_profiles": True`), then sync and apply:
+
+```powershell
+# 1. Fetch Chromium (set DEPOT_TOOLS_WIN_TOOLCHAIN=0 for local VS installation)
+set DEPOT_TOOLS_WIN_TOOLCHAIN=0
+set GYP_MSVS_VERSION=2026
+set GYP_DEFINES="target_arch=x64"
+gclient sync -D
+```
+
+Use the helper script from this repository:
+
+```powershell
+# Creates branch unified-adbs-rtwq at e67f4ba268... and applies the scheduler patch
+.\scripts\apply_patches.ps1 -ChromiumSrc "C:\path\to\chromium\src"
+
+# Add -ApplyWinSdk26100Compat if building on Windows SDK 10.0.26100.0 instead of 10.0.28000.0
+# Add -SkipCheckout to apply via git apply --3way onto your current HEAD
+```
+
+Or apply manually inside `src`:
+
+```powershell
+cd src
+git checkout -b unified-adbs-rtwq e67f4ba268d8ab51eec526dd7e1a7b09a4ffd1b1
+git apply --3way ..\chromium-adbs-rtwq\patches\unified_adbs_rtwq_scheduler.patch
+
+# Optional (Windows SDK 10.0.26100.0 only):
+git apply ..\chromium-adbs-rtwq\patches\win_sdk_26100_compat.patch
+```
+
+---
+
+## 3. Build Configuration (`configs/args.release_pgo.gn`)
+
+Copy [`configs/args.release_pgo.gn`](configs/args.release_pgo.gn) to `src\out\Release_PGO\args.gn` (see [`configs/args.release_pgo.gn`](configs/args.release_pgo.gn) for the exact GN arguments):
+
+```powershell
+New-Item -ItemType Directory -Force src\out\Release_PGO | Out-Null
+Copy-Item .\configs\args.release_pgo.gn src\out\Release_PGO\args.gn
+
+$env:DEPOT_TOOLS_WIN_TOOLCHAIN = "0"
+$env:GYP_MSVS_VERSION = "2026"
+$env:GYP_DEFINES = "target_arch=x64"
+cd src
+gn gen out\Release_PGO
+autoninja -C out\Release_PGO chrome
+```
+
+> **Optional benchmarking tip:** To prevent non-branded Chromium builds from automatically enabling unshipped experimental trials in `testing/variations/fieldtrial_testing_config.json` (e.g., `SkiaGraphiteWinIntel`, `V8Turbolev`, `ExtremeLightweightUAFDetector`), either add `disable_fieldtrial_testing_config = true` to `args.gn` before building, or pass `--disable-field-trial-config` at runtime.
+
+---
+
+## 4. Command-Line Flags Reference
+
+### Primary Mode Selector
+- **Mode 1 — Baseline Blink** *(default)*:
+  ```powershell
+  .\src\out\Release_PGO\chrome.exe --blink-scheduler-mode=legacy
+  ```
+- **Mode 2 — Adaptive Deadline**:
+  ```powershell
+  .\src\out\Release_PGO\chrome.exe --blink-scheduler-mode=adaptive
+  ```
+- **Mode 3 — Adaptive Deadline + Windows RTWQ/MMCSS**:
+  ```powershell
+  .\src\out\Release_PGO\chrome.exe --blink-scheduler-mode=rtwq
+  ```
+
+### Optional Tuning & Ablation Flags (Propagated Browser -> Renderer)
+- `--blink-adaptive-dynamic-budget` — Enables dynamic EWMA budget contraction & early-completion deferral.
+- `--blink-adaptive-guard-ms=<int>` — Overrides `admission_guard_floor` in ms (default `17`; `0` = pure EDF).
+- `--blink-adaptive-promo-ratio=<float>` — Overrides `approaching_threshold_ratio` in `[0.0, 1.0]` (default `0.25`).
+- `--blink-adaptive-relax-above-nominal` — Allows budgets to relax above nominal up to `max_deadline`.
+- `--blink-rtwq-mmcss-class=<string>` — MMCSS class (`Pro Audio` default, `Audio`, `Games`, or `none`).
+- `--blink-rtwq-private-queue` — Uses private `RTWQ_STANDARD_WORKQUEUE` instead of shared MMCSS work queue.
+- `--blink-rtwq-disable-pcore-pin` — Disables foreground P-core `SetThreadSelectedCpuSets` pinning.
+- `--blink-rtwq-disable-deadline-hints` — Disables idle-only `RtwqSetDeadline2` hints.
+
+---
+
+## 5. Verified Unit Tests & Runtime Checks (`v1-baseline`)
+
+- **Unit Tests (`out\Release_Test`)**:
+  - `.\out\Release_Test\base_unittests.exe --gtest_filter="*SequenceManager*:*TaskQueue*:*Deadline*:*Rtwq*:*MessagePumpDefault*"` -> **418 / 418 PASSED**
+  - `.\out\Release_Test\blink_platform_unittests.exe --gtest_filter="*MainThreadScheduler*:*AdaptiveDeadline*"` -> **120 / 120 PASSED**
+- **Official PGO Binary Verification (`out\Release_PGO\chrome.exe`)**:
+  - `legacy`: `Modules=[]`, `MaxThreadPri=11`
+  - `adaptive`: `Modules=[]`, `MaxThreadPri=15` (`kRealtimeAudio`)
+  - `rtwq` (sandboxed & `--no-sandbox`): `Modules=[RTWorkQ.dll, Avrt.dll]`, `MaxThreadPri=16` (confirmed working inside the Windows renderer sandbox)
+
+---
+
+## 6. Running 3-Way A/B/C Benchmarks
+
+> **Windows Downloads folder note:** Uninstalled binaries under `C:\Users\<user>\Downloads\...` lack Windows AppContainer/LPAC ACLs for the Network Service process, so [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py) passes `--disable-features=NetworkServiceSandbox` by default (keeping the Blink renderer sandbox intact; pass `--keep-network-sandbox` to override or `--no-sandbox` to disable all sandboxing).
+
+### Uncontended Speedometer 3.1
+```powershell
+python3.bat .\benchmarks\run_speedometer_abc.py --iterations 10 --modes legacy,adaptive,rtwq --extra-flags "--disable-field-trial-config" --output-json speedometer3_abc_uncontended.json
+```
+
+### Order-Balanced Contended Speedometer 3.1 (Forward ABC + Reversed CBA)
+On thermally constrained hybrid CPUs (such as Intel Core Ultra 7 268V Lunar Lake transitioning from PL2 to PL1 across 30 consecutive iterations), run both forward and reversed orders with a cooldown between runs:
+
+```powershell
+python3.bat .\benchmarks\run_speedometer_abc.py --iterations 10 --modes legacy,adaptive,rtwq --bg-noise-threads 6 --extra-flags "--disable-field-trial-config" --output-json speedometer3_abc_contended.json
+Start-Sleep -Seconds 30
+python3.bat .\benchmarks\run_speedometer_abc.py --iterations 10 --modes rtwq,adaptive,legacy --bg-noise-threads 6 --extra-flags "--disable-field-trial-config" --output-json speedometer3_abc_contended_reversed.json
+```
+
+**Observed `v1-baseline` Contended Balance Summary (6 CPU-burn processes):**
+- [`benchmarks/results/speedometer3_abc_contended.json`](benchmarks/results/speedometer3_abc_contended.json) (`legacy -> adaptive -> rtwq`): `legacy=23.66`, `adaptive=20.22`, `rtwq=20.31`
+- [`benchmarks/results/speedometer3_abc_contended_reversed.json`](benchmarks/results/speedometer3_abc_contended_reversed.json) (`rtwq -> adaptive -> legacy`): `rtwq=27.83`, `adaptive=19.82`, `legacy=18.54`
+- **Order-balanced mean:** `legacy=21.10`, `adaptive=20.02` (`-5.12%`), **`rtwq=24.07` (`+14.08%` vs. `legacy`)**
+
+### Manual Launch on Official `browserbench.org` (PowerShell)
+```powershell
+$chrome = ".\src\out\Release_PGO\chrome.exe"
+$url    = "https://browserbench.org/Speedometer3.1/"
+
+& $chrome --blink-scheduler-mode=legacy   --disable-field-trial-config --disable-features=NetworkServiceSandbox --user-data-dir="$env:TEMP\sp3_legacy"   --no-first-run --no-default-browser-check $url
+& $chrome --blink-scheduler-mode=adaptive --disable-field-trial-config --disable-features=NetworkServiceSandbox --user-data-dir="$env:TEMP\sp3_adaptive" --no-first-run --no-default-browser-check $url
+& $chrome --blink-scheduler-mode=rtwq     --disable-field-trial-config --disable-features=NetworkServiceSandbox --user-data-dir="$env:TEMP\sp3_rtwq"     --no-first-run --no-default-browser-check $url
+```
