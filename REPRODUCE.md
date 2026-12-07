@@ -14,7 +14,7 @@ This repository packages a cumulative patch set and benchmark harness to build a
 - **Cumulative Scheduler Patch**: [`patches/unified_adbs_rtwq_scheduler.patch`](patches/unified_adbs_rtwq_scheduler.patch) (`39` files: `33` modified + `6` new; `2,984` insertions / `53` deletions)
 - **Optional Local SDK Patch**: [`patches/win_sdk_26100_compat.patch`](patches/win_sdk_26100_compat.patch) (`4` files allowing builds with Windows SDK `10.0.26100.0` instead of `10.0.28000.0` under VS 2026)
 - **GN Build Config**: [`configs/args.release_pgo.gn`](configs/args.release_pgo.gn)
-- **3-Way Benchmark Harness**: [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py)
+- **3-Way Benchmark Harness & Telemetry**: [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py), [`benchmarks/win_telemetry.py`](benchmarks/win_telemetry.py), [`benchmarks/test_win_telemetry.py`](benchmarks/test_win_telemetry.py)
 
 ---
 
@@ -117,13 +117,28 @@ autoninja -C out\Release_PGO chrome
 
 > **Windows Downloads folder note:** Uninstalled binaries under `C:\Users\<user>\Downloads\...` lack Windows AppContainer/LPAC ACLs for the Network Service process, so [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py) passes `--disable-features=NetworkServiceSandbox` by default (keeping the Blink renderer sandbox intact; pass `--keep-network-sandbox` to override or `--no-sandbox` to disable all sandboxing).
 
-### Uncontended Speedometer 3.1
+### Phase 2 Interleaved Benchmark & Efficiency Telemetry
+
+`benchmarks/run_speedometer_abc.py` now defaults to `--disable-field-trial-config` (pass `--allow-field-trial-config` to opt back into Chromium's unshipped `fieldtrial_testing_config.json`), supports thermally-balanced multi-round execution (`--rounds`, `--schedule interleaved`, `--cooldown-sec`, `--warm-profile`), captures in-page `long-animation-frame` (LoAF) & `longtask` tail-latency metrics, and attaches `benchmarks/win_telemetry.py` (`NtQuerySystemInformation` process-tree cycles, context switches, max thread priority, working set, and best-effort PDH power) to print 3 summary tables:
+
+1. **Throughput & Paired Statistics**: Mean, Warm Mean, Median, IQR, Paired Delta %, and pure-stdlib two-tailed paired t-test `p`-value.
+2. **Tail Latency & Frame Pacing**: Suite `Async p95/p99` ms plus in-page `LoAF` count, `p95`, `Max`, and `Blocking` ms.
+3. **Compute, Scheduling & Power Efficiency**: Billions of CPU cycles per iteration (`Cyc/Iter(B)`), cycles per Speedometer point (`Cyc/Pt(B)`), `CPU ms/it`, `Kern%`, context switches/iteration (`CtxSw/it`), `MaxPri`, `PeakWS`, and `Power` (when EMI/Power Meter PDH counters are accessible).
+
+### Uncontended Speedometer 3.1 (Interleaved 4 Rounds × 5 Iterations + Warm Cache)
 ```powershell
-python3.bat .\benchmarks\run_speedometer_abc.py --iterations 10 --modes legacy,adaptive,rtwq --extra-flags "--disable-field-trial-config" --output-json speedometer3_abc_uncontended.json
+python3.bat .\benchmarks\run_speedometer_abc.py --rounds 4 --iterations 5 --warm-profile --cooldown-sec 15 --modes legacy,adaptive,rtwq --output-json speedometer3_phase2_uncontended.json
 ```
 
-### Order-Balanced Contended Speedometer 3.1 (Forward ABC + Reversed CBA)
-On thermally constrained hybrid CPUs (such as Intel Core Ultra 7 268V Lunar Lake transitioning from PL2 to PL1 across 30 consecutive iterations), run both forward and reversed orders with a cooldown between runs:
+### Contended Speedometer 3.1 (6 Background CPU-Burn Processes, Interleaved 4 Rounds × 5 Iterations)
+```powershell
+python3.bat .\benchmarks\run_speedometer_abc.py --rounds 4 --iterations 5 --warm-profile --cooldown-sec 15 --bg-noise-threads 6 --modes legacy,adaptive,rtwq --output-json speedometer3_phase2_contended.json
+```
+
+*(Optional: pass `--trace-dir .\traces` to capture Chrome startup Perfetto traces `<mode>_r<round>.json` across `toplevel,blink,scheduler,latencyInfo`, or run `python3.bat .\benchmarks\test_win_telemetry.py` to verify OS telemetry self-tests.)*
+
+### Legacy Single-Round Repro (v1-baseline Reference)
+For thermally balanced single-block validation matching `v1-baseline`, run forward ABC and reversed CBA with a cooldown between blocks:
 
 ```powershell
 python3.bat .\benchmarks\run_speedometer_abc.py --iterations 10 --modes legacy,adaptive,rtwq --bg-noise-threads 6 --extra-flags "--disable-field-trial-config" --output-json speedometer3_abc_contended.json

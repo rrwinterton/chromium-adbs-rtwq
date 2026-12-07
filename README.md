@@ -51,7 +51,9 @@ To cancel Lunar Lake PL2 → PL1 thermal throttling across a 30-iteration run, c
 | [`configs/args.release_pgo.gn`](configs/args.release_pgo.gn) | Official PGO + ThinLTO GN build arguments |
 | [`configs/.gclient.example`](configs/.gclient.example) | Example `.gclient` enabling `checkout_pgo_profiles = True` |
 | [`scripts/apply_patches.ps1`](scripts/apply_patches.ps1) | PowerShell 5.1 helper to create the branch and apply patches cleanly |
-| [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py) | Automated 3-way A/B/C Speedometer 3.1 runner (optional CPU contention noise pool) |
+| [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py) | Thermally-balanced interleaved 3-way Speedometer 3.1 runner with LoAF/Async tail-latency & OS telemetry |
+| [`benchmarks/win_telemetry.py`](benchmarks/win_telemetry.py) | Zero-dependency Windows x64 process-tree (`NtQuerySystemInformation`), cycle, priority, and PDH power sampler |
+| [`benchmarks/test_win_telemetry.py`](benchmarks/test_win_telemetry.py) | Unit/smoke test for `ProcessTreeMonitor` and `SystemPowerMonitor` |
 | [`benchmarks/results/`](benchmarks/results/) | Captured `v1-baseline` JSON results |
 | [`REPRODUCE.md`](REPRODUCE.md) | Full build, flag reference, and reproduction instructions |
 
@@ -69,11 +71,11 @@ cd C:\path\to\chromium\src
 gn gen out\Release_PGO
 autoninja -C out\Release_PGO chrome
 
-# 3. Run the 3-way benchmark (add --extra-flags "--disable-field-trial-config" to disable unshipped trials)
-python3.bat .\benchmarks\run_speedometer_abc.py --chrome-exe C:\path\to\chromium\src\out\Release_PGO\chrome.exe --speedometer-dir C:\path\to\chromium\src\third_party\speedometer\v3.1
+# 3. Run the thermally-balanced Phase 2 benchmark (disables unshipped field trials by default)
+python3.bat .\benchmarks\run_speedometer_abc.py --rounds 4 --iterations 5 --warm-profile --cooldown-sec 15 --chrome-exe C:\path\to\chromium\src\out\Release_PGO\chrome.exe --speedometer-dir C:\path\to\chromium\src\third_party\speedometer\v3.1
 ```
 
-See [`REPRODUCE.md`](REPRODUCE.md) for all tuning flags and manual PowerShell launch commands.
+Outputs three summary tables — **Throughput & Paired Statistics** (including two-tailed paired `p`-values), **Tail Latency & Frame Pacing** (`Async p95/p99` and in-page `LoAF`), and **Compute, Scheduling & Power Efficiency** (`Cyc/Iter`, `Cyc/Pt`, `CtxSw/it`, `MaxPri`, `PeakWS`, and PDH `Power`) — and writes detailed per-round + aggregated JSON results. See [`REPRODUCE.md`](REPRODUCE.md) for full options and manual PowerShell launch commands.
 
 ---
 
