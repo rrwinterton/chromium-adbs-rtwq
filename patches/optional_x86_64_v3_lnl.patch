@@ -1,0 +1,31 @@
+diff --git a/build/config/compiler/BUILD.gn b/build/config/compiler/BUILD.gn
+index 867471391c..e1c5a16989 100644
+--- a/build/config/compiler/BUILD.gn
++++ b/build/config/compiler/BUILD.gn
+@@ -592,6 +592,13 @@ config("compiler") {
+   if (is_clang) {
+     # Flags for diagnostics.
+     cflags += [ "-fcolor-diagnostics" ]
++
++    if (use_intel_lnl_opt && is_win && current_cpu == "x64") {
++      cflags += [
++        "/arch:AVX2",
++        "/clang:-mtune=pantherlake",
++      ]
++    }
+     if (!is_wasm) {
+       cflags += [ "-fdiagnostics-show-inlining-chain" ]
+     }
+diff --git a/build/config/compiler/compiler.gni b/build/config/compiler/compiler.gni
+index 06b014404d..37260db548 100644
+--- a/build/config/compiler/compiler.gni
++++ b/build/config/compiler/compiler.gni
+@@ -27,6 +27,8 @@ if (is_apple) {
+ }
+ 
+ declare_args() {
++  # Enable Lunar Lake / Panther Lake x64 ISA and microarchitecture tuning.
++  use_intel_lnl_opt = false
+   if (!is_win && !is_mac && !is_ios) {
+     # Link using a non-lld linker (e.g., mold or wild). See https://crbug.com/40208899
+     experimental_linker_path = ""

@@ -1,0 +1,34 @@
+is_component_build = false
+is_debug = false
+proprietary_codecs = true
+ffmpeg_branding = "Chrome"
+is_official_build = true
+
+# Phase 2: Merged Local (3x) + Official Win64 (1x) PGO + ThinLTO
+chrome_pgo_phase = 2
+pgo_data_path = "//out/Release_PGO_Gen/merged_rtwq_win64.profdata"
+use_thin_lto = true
+thin_lto_enable_optimizations = true
+disable_fieldtrial_testing_config = true
+enable_resource_allowlist_generation = false
+
+# Intel Lunar Lake (Core Ultra 7 268V) microarchitecture tuning
+use_intel_lnl_opt = true
+
+dcheck_always_on = false
+enable_iterator_debugging = false
+v8_enable_debugging_features = false
+v8_enable_verification_features = false
+cppgc_enable_api_checks = false
+cppgc_enable_slow_api_checks = false
+
+v8_force_optimize_speed = true
+v8_enable_builtins_optimization = true
+v8_enable_maglev = true
+v8_enable_turbofan = true
+v8_enable_pointer_compression = true
+
+target_cpu = "x64"
+symbol_level = 0
+blink_symbol_level = 0
+v8_symbol_level = 0

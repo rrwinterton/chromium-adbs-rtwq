@@ -14,7 +14,11 @@ param(
 
     [switch]$SkipCheckout,
 
-    [switch]$ApplyWinSdk26100Compat
+    [switch]$ApplyWinSdk26100Compat,
+
+    [switch]$ApplyPhase4PerfTweaks,
+
+    [switch]$ApplyIntelLnlOpt
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,12 +26,20 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $SchedulerPatch = Join-Path $RepoRoot "patches\unified_adbs_rtwq_scheduler.patch"
 $SdkCompatPatch = Join-Path $RepoRoot "patches\win_sdk_26100_compat.patch"
+$PerfTweaksPatch = Join-Path $RepoRoot "patches\optional_perf_tweaks.patch"
+$IntelLnlPatch = Join-Path $RepoRoot "patches\optional_x86_64_v3_lnl.patch"
 
 if (-not (Test-Path -LiteralPath $SchedulerPatch)) {
     throw "Scheduler patch not found: $SchedulerPatch"
 }
 if ($ApplyWinSdk26100Compat -and -not (Test-Path -LiteralPath $SdkCompatPatch)) {
     throw "Windows SDK compat patch not found: $SdkCompatPatch"
+}
+if ($ApplyPhase4PerfTweaks -and -not (Test-Path -LiteralPath $PerfTweaksPatch)) {
+    throw "Phase 4 perf tweaks patch not found: $PerfTweaksPatch"
+}
+if ($ApplyIntelLnlOpt -and -not (Test-Path -LiteralPath $IntelLnlPatch)) {
+    throw "Intel LNL opt patch not found: $IntelLnlPatch"
 }
 
 $ResolvedSrc = (Resolve-Path -LiteralPath $ChromiumSrc).Path
@@ -74,6 +86,22 @@ if ($ApplyWinSdk26100Compat) {
     & git -C $ResolvedSrc apply --3way $SdkCompatPatch
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to apply $SdkCompatPatch"
+    }
+}
+
+if ($ApplyPhase4PerfTweaks) {
+    Write-Host "Applying $PerfTweaksPatch..."
+    & git -C $ResolvedSrc apply --3way $PerfTweaksPatch
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply $PerfTweaksPatch"
+    }
+}
+
+if ($ApplyIntelLnlOpt) {
+    Write-Host "Applying $IntelLnlPatch..."
+    & git -C $ResolvedSrc apply --3way $IntelLnlPatch
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply $IntelLnlPatch"
     }
 }
 

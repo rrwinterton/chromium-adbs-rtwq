@@ -88,19 +88,47 @@ Phase 3 optimizations: lock-free direct `WaitForMultipleObjects` wait on `{event
 
 ---
 
+## Phase 4 Results (`Release_PGO_Max`, `--disable-field-trial-config --warm-profile`)
+
+Phase 4 adds [`patches/optional_perf_tweaks.patch`](patches/optional_perf_tweaks.patch) (PartitionAlloc empty slot-span ring & renderer `SchedulerLoopQuarantine` removal, `kRecordLockAcquisitionTime` off, `LockImpl` 64-spin before `AcquireSRWLockExclusive`, V8 foreground job policy, and 16-token HTML parser yield throttling), [`patches/optional_x86_64_v3_lnl.patch`](patches/optional_x86_64_v3_lnl.patch) (`/arch:AVX2` + `/clang:-mtune=pantherlake`), and `3×` local Speedometer + `1×` official Win64 merged PGO + ThinLTO ([`configs/args.release_pgo_max.gn`](configs/args.release_pgo_max.gn)). See [`PHASE4_RESULTS.md`](PHASE4_RESULTS.md) for the full breakdown.
+
+### Uncontended (2 Interleaved Rounds × 4 Iterations — [`benchmarks/results/phase4_uncontended.json`](benchmarks/results/phase4_uncontended.json))
+
+| Mode | Mean | Warm | Median | Delta (`p`) | Async p95 / p99 | LoAF # | Cyc/Pt | Power |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `legacy` | 30.55 | 32.61 | 32.48 | baseline | 12.04 / 14.37 ms | 35.0 | 0.477B | 15.8 W |
+| `adaptive` | 32.38 | 34.50 | 34.29 | **+5.99%** (`0.0530`) | 11.87 / 13.29 ms | 33.5 | 0.459B | 16.0 W |
+| `rtwq` | **32.65** | **34.84** | **34.49** | **+6.90%** (`0.0698`) | **11.47 / 13.17 ms** | **31.0** | **0.451B** | 15.9 W |
+
+### PL1-Preheated Contended — 6 CPU-Burn Processes (2 Rounds × 4 Iters, `--noise-preheat-sec 25` — [`benchmarks/results/phase4_contended.json`](benchmarks/results/phase4_contended.json))
+
+| Mode | Mean | Warm | Median | Delta (`p`) | Async p95 / p99 | LoAF # / Block ms | Cyc/Pt | CtxSw/it | Power |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `legacy` | 17.02 | 18.30 | 18.23 | baseline | 26.73 / 31.22 ms | 102.5 / 503.9 ms | 1.384B | 37,841 | 16.9 W |
+| `adaptive` | **18.49** | **19.69** | **19.49** | **+8.67%** (`0.0963`) | **24.16 / 28.06 ms** | **92.5 / 340.6 ms** | **1.222B** | 37,831 | 17.0 W |
+| `rtwq` | 17.84 | 19.05 | 18.98 | **+4.83%** (`0.0250`) | 24.79 / 29.45 ms | 100.5 / 446.1 ms | 1.301B | **36,602** | 17.0 W |
+
+---
+
 ## Repository Layout
 
 | Path | Purpose |
 | :--- | :--- |
 | [`patches/unified_adbs_rtwq_scheduler.patch`](patches/unified_adbs_rtwq_scheduler.patch) | Clean cumulative Chromium scheduler patch (39 files: 33 modified + 6 new) |
 | [`patches/win_sdk_26100_compat.patch`](patches/win_sdk_26100_compat.patch) | Optional compatibility patch when building with Windows SDK `10.0.26100.0` on VS 2026 |
+| [`patches/optional_perf_tweaks.patch`](patches/optional_perf_tweaks.patch) | Optional Phase 4 PartitionAlloc, `LockImpl` spin, V8 job policy, and HTML parser yield optimizations |
+| [`patches/optional_x86_64_v3_lnl.patch`](patches/optional_x86_64_v3_lnl.patch) | Optional Lunar Lake / Panther Lake `/arch:AVX2` + `-mtune=pantherlake` compiler tuning (`use_intel_lnl_opt`) |
 | [`configs/args.release_pgo.gn`](configs/args.release_pgo.gn) | Official PGO + ThinLTO GN build arguments |
+| [`configs/args.release_pgo_gen.gn`](configs/args.release_pgo_gen.gn) | Phase 1 local PGO instrumentation GN arguments (`Release_PGO_Gen`) |
+| [`configs/args.release_pgo_max.gn`](configs/args.release_pgo_max.gn) | Phase 2 merged local (`3×`) + official (`1×`) PGO + ThinLTO GN arguments (`Release_PGO_Max`) |
 | [`configs/.gclient.example`](configs/.gclient.example) | Example `.gclient` enabling `checkout_pgo_profiles = True` |
 | [`scripts/apply_patches.ps1`](scripts/apply_patches.ps1) | PowerShell 5.1 helper to create the branch and apply patches cleanly |
+| [`scripts/collect_local_pgo.py`](scripts/collect_local_pgo.py) | Local PGO `.profraw` collector (with graceful Chrome shutdown) and `3:1` official profile merger |
 | [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py) | Thermally-balanced interleaved 3-way Speedometer 3.1 runner with LoAF/Async tail-latency & OS telemetry |
 | [`benchmarks/win_telemetry.py`](benchmarks/win_telemetry.py) | Zero-dependency Windows x64 process-tree (`NtQuerySystemInformation`), cycle, priority, and PDH power sampler |
 | [`benchmarks/test_win_telemetry.py`](benchmarks/test_win_telemetry.py) | Unit/smoke test for `ProcessTreeMonitor` and `SystemPowerMonitor` |
-| [`benchmarks/results/`](benchmarks/results/) | Captured `v1-baseline`, `phase2`, and `phase3` JSON results |
+| [`benchmarks/results/`](benchmarks/results/) | Captured `v1-baseline`, `phase2`, `phase3`, and `phase4` JSON results |
+| [`PHASE4_RESULTS.md`](PHASE4_RESULTS.md) | Summary of Phase 4 results, test methodology, and mode value propositions |
 | [`REPRODUCE.md`](REPRODUCE.md) | Full build, flag reference, and reproduction instructions |
 
 ---

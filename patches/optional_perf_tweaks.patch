@@ -1,0 +1,168 @@
+diff --git a/base/allocator/partition_alloc_features.cc b/base/allocator/partition_alloc_features.cc
+index a9536b95ea..d1d5b4d880 100644
+--- a/base/allocator/partition_alloc_features.cc
++++ b/base/allocator/partition_alloc_features.cc
+@@ -97,7 +97,8 @@ BASE_FEATURE_PARAM(int,
+                    kPartitionAllocLargeEmptySlotSpanRingSize,
+                    &kPartitionAllocLargeEmptySlotSpanRing,
+                    "ring-size",
+-                   partition_alloc::internal::SlotSpanRingMaxSize::kMedium);
++                   static_cast<int>(
++                       partition_alloc::internal::kMaxEmptySlotSpanRingSize));
+ 
+ BASE_FEATURE(kPartitionAllocMinProvisioningSize, FEATURE_DISABLED_BY_DEFAULT);
+ BASE_FEATURE_PARAM(size_t,
+@@ -127,11 +128,10 @@ constinit const FeatureParam<PartitionAllocWithAdvancedChecksEnabledProcesses>
+         PartitionAllocWithAdvancedChecksEnabledProcesses::kBrowserOnly,
+         &kPartitionAllocWithAdvancedChecksEnabledProcessesOptions};
+ 
+-// Enabled-by-default. Without proper
+-// `PartitionAllocSchedulerLoopQuarantineConfig` configuration, the feature
+-// remains effectively disabled.
++// Disabled by default to avoid per-task synchronous quarantine purges and
++// DiscardVirtualMemory syscalls on CrRendererMain.
+ BASE_FEATURE(kPartitionAllocSchedulerLoopQuarantine,
+-             FEATURE_ENABLED_BY_DEFAULT);
++             FEATURE_DISABLED_BY_DEFAULT);
+ // Strip excess whitespace from multiline JSON strings.
+ #define PA_JSON_STRING(...) #__VA_ARGS__
+ 
+diff --git a/base/allocator/partition_alloc_support.cc b/base/allocator/partition_alloc_support.cc
+index 0fef5dd28c..bcbb8c5750 100644
+--- a/base/allocator/partition_alloc_support.cc
++++ b/base/allocator/partition_alloc_support.cc
+@@ -146,9 +146,9 @@ constexpr base::TimeDelta kFirstPAPurgeOrReclaimDelay = base::Minutes(1);
+ // Only tolerate up to |total_size_of_committed_pages >>
+ // k***MaxEmptySlotSpansDirtyBytesShift| dirty bytes in empty slot
+ // spans.
+-constexpr int kForegroundMaxEmptySlotSpansDirtyBytesShift = 2;
++constexpr int kForegroundMaxEmptySlotSpansDirtyBytesShift = 1;
+ constexpr int kBackgroundMaxEmptySlotSpansDirtyBytesShift = 3;
+-constexpr int kDefaultMaxEmptySlotSpansDirtyBytesShift = 3;
++constexpr int kDefaultMaxEmptySlotSpansDirtyBytesShift = 1;
+ #endif
+ 
+ // This is defined in content/public/common/content_switches.h, which is not
+@@ -970,6 +970,9 @@ void ReconfigureSchedulerLoopQuarantineBranch(
+     return;
+   }
+   std::string process_type_identifier = GetProcessTypeIdentifier();
++  if (process_type_identifier == switches::kRendererProcess) {
++    return;
++  }
+   partition_alloc::internal::SchedulerLoopQuarantineConfig config =
+       GetSchedulerLoopQuarantineConfiguration(process_type_identifier,
+                                               branch_type);
+@@ -1265,19 +1268,25 @@ void PartitionAllocSupport::ReconfigureAfterFeatureListInit(
+   }
+ 
+   std::string process_type_identifier = GetProcessTypeIdentifier();
++  const bool is_renderer = process_type_identifier == switches::kRendererProcess;
+   const auto scheduler_loop_quarantine_global_config =
+-      GetSchedulerLoopQuarantineConfiguration(
+-          process_type_identifier, SchedulerLoopQuarantineBranchType::kGlobal);
++      is_renderer ? partition_alloc::internal::SchedulerLoopQuarantineConfig{}
++                  : GetSchedulerLoopQuarantineConfiguration(
++                        process_type_identifier,
++                        SchedulerLoopQuarantineBranchType::kGlobal);
+   const auto scheduler_loop_quarantine_thread_local_config =
+-      GetSchedulerLoopQuarantineConfiguration(
+-          process_type_identifier,
+-          SchedulerLoopQuarantineBranchType::kThreadLocalDefault);
++      is_renderer ? partition_alloc::internal::SchedulerLoopQuarantineConfig{}
++                  : GetSchedulerLoopQuarantineConfiguration(
++                        process_type_identifier,
++                        SchedulerLoopQuarantineBranchType::kThreadLocalDefault);
+   const auto scheduler_loop_quarantine_for_sanitized_object_config =
+-      GetSchedulerLoopQuarantineConfiguration(
+-          process_type_identifier,
+-          SchedulerLoopQuarantineBranchType::kSanitizedObject);
++      is_renderer ? partition_alloc::internal::SchedulerLoopQuarantineConfig{}
++                  : GetSchedulerLoopQuarantineConfiguration(
++                        process_type_identifier,
++                        SchedulerLoopQuarantineBranchType::kSanitizedObject);
+ 
+-  if (HasSchedulerLoopQuarantineTaskControl(process_type_identifier)) {
++  if (!is_renderer &&
++      HasSchedulerLoopQuarantineTaskControl(process_type_identifier)) {
+     base::EnableSchedulerLoopQuarantineTaskControlledPurge();
+   }
+ 
+diff --git a/base/features.cc b/base/features.cc
+index a3c273e62d..17ba0a85ab 100644
+--- a/base/features.cc
++++ b/base/features.cc
+@@ -96,7 +96,7 @@ BASE_FEATURE_PARAM(int,
+ 
+ // Controls whether lock acquisition times are recorded and reported by a
+ // given thread.
+-BASE_FEATURE(kRecordLockAcquisitionTime, FEATURE_ENABLED_BY_DEFAULT);
++BASE_FEATURE(kRecordLockAcquisitionTime, FEATURE_DISABLED_BY_DEFAULT);
+ BASE_FEATURE_PARAM(std::string,
+                    kRecordLockAcquisitionTimeAllowedThreads,
+                    &kRecordLockAcquisitionTime,
+diff --git a/base/synchronization/lock_impl_win.cc b/base/synchronization/lock_impl_win.cc
+index 056e421046..477d0fc1f4 100644
+--- a/base/synchronization/lock_impl_win.cc
++++ b/base/synchronization/lock_impl_win.cc
+@@ -7,6 +7,7 @@
+ #include <windows.h>
+ 
+ #include "base/synchronization/lock_metrics_recorder.h"
++#include "partition_alloc/yield_processor.h"
+ 
+ namespace base {
+ namespace internal {
+@@ -16,6 +17,12 @@ LockImpl::LockImpl() : native_handle_(SRWLOCK_INIT) {}
+ LockImpl::~LockImpl() = default;
+ 
+ void LockImpl::LockInternal(const LockMetricTagList& tags) {
++  for (int spin = 0; spin < 64; ++spin) {
++    PA_YIELD_PROCESSOR;
++    if (Try()) [[likely]] {
++      return;
++    }
++  }
+   LockMetricsRecorder::ScopedLockAcquisitionTimer timer(tags);
+   ::AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&native_handle_));
+ }
+diff --git a/gin/v8_platform.cc b/gin/v8_platform.cc
+index d68dd800ad..638ba9b536 100644
+--- a/gin/v8_platform.cc
++++ b/gin/v8_platform.cc
+@@ -305,7 +305,10 @@ std::unique_ptr<v8::JobHandle> V8Platform::CreateJobImpl(
+   auto* job_task_ptr = job_task.get();
+   auto handle = base::CreateJob(
+       V8ToBaseLocation(location),
+-      {ToBaseTaskPriority(priority), base::ThreadPolicy::PREFER_BACKGROUND},
++      {ToBaseTaskPriority(priority),
++       priority == v8::TaskPriority::kBestEffort
++           ? base::ThreadPolicy::PREFER_BACKGROUND
++           : base::ThreadPolicy::MUST_USE_FOREGROUND},
+       base::BindRepeating(
+           [](const std::unique_ptr<v8::JobTask>& job_task,
+              base::JobDelegate* delegate) {
+diff --git a/third_party/blink/renderer/core/html/parser/html_document_parser.cc b/third_party/blink/renderer/core/html/parser/html_document_parser.cc
+index 47b17c85ac..d7b1fd3fde 100644
+--- a/third_party/blink/renderer/core/html/parser/html_document_parser.cc
++++ b/third_party/blink/renderer/core/html/parser/html_document_parser.cc
+@@ -856,12 +856,16 @@ bool HTMLDocumentParser::PumpTokenizer() {
+       DCHECK_EQ(task_runner_state_->GetMode(), kAllowDeferredParsing);
+       if (!RuntimeEnabledFeatures::
+               HTMLParserYieldAndDelayOftenForTestingEnabled()) {
+-        elapsed_time = chunk_parsing_timer.Elapsed();
+-        should_yield = elapsed_time >= timed_budget;
++        if ((tokens_parsed & 15) == 0 ||
++            next_token_status == kHaveTokensAfterScript) {
++          elapsed_time = chunk_parsing_timer.Elapsed();
++          should_yield = elapsed_time >= timed_budget;
++          should_yield |= scheduler_->ShouldYieldForHighPriorityWork();
++        }
+       } else {
+         should_yield = budget <= 0;
++        should_yield |= scheduler_->ShouldYieldForHighPriorityWork();
+       }
+-      should_yield |= scheduler_->ShouldYieldForHighPriorityWork();
+       should_yield &= task_runner_state_->HaveExitedHeader();
+       // Yield for preloads even if we haven't exited the header, since they
+       // should be dispatched as soon as possible.
