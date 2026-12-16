@@ -532,6 +532,8 @@ def run_single_benchmark(
         "--disable-extensions",
         "--disable-popup-blocking",
         "--enable-precise-memory-info",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
         "--window-size=1280,900",
     ]
     if headless:
@@ -1064,12 +1066,14 @@ def main():
     collect_telemetry = not args.no_telemetry
 
     common_flags = []
+    disabled_features = ["CalculateNativeWinOcclusion"]
     if args.no_sandbox:
         common_flags.append("--no-sandbox")
     elif not args.keep_network_sandbox:
         # Builds under C:\Users\<user>\Downloads lack LPAC ACLs for the Windows
         # Network Service AppContainer, while keeping the renderer sandbox on.
-        common_flags.append("--disable-features=NetworkServiceSandbox")
+        disabled_features.append("NetworkServiceSandbox")
+    common_flags.append(f"--disable-features={','.join(disabled_features)}")
     if disable_ft_config:
         common_flags.append("--disable-field-trial-config")
     if args.extra_flags.strip():

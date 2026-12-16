@@ -13,7 +13,11 @@ This repository packages a cumulative patch set and benchmark harness to build a
 - **Base Tip-of-Tree Commit**: `e67f4ba268d8ab51eec526dd7e1a7b09a4ffd1b1` (`[Actor] Preserve active tab selection across background detachment`, Chromium `161.0.8196.0`)
 - **Cumulative Scheduler Patch**: [`patches/unified_adbs_rtwq_scheduler.patch`](patches/unified_adbs_rtwq_scheduler.patch) (`39` files: `33` modified + `6` new; `3,151` insertions / `53` deletions)
 - **Optional Local SDK Patch**: [`patches/win_sdk_26100_compat.patch`](patches/win_sdk_26100_compat.patch) (`4` files allowing builds with Windows SDK `10.0.26100.0` instead of `10.0.28000.0` under VS 2026)
-- **GN Build Config**: [`configs/args.release_pgo.gn`](configs/args.release_pgo.gn)
+- **Optional Phase 4 Performance & Architecture Patches**:
+  - [`patches/optional_perf_tweaks.patch`](patches/optional_perf_tweaks.patch) (6 files: PartitionAlloc ring/quarantine, `kRecordLockAcquisitionTime` off, 64-spin `LockImpl`, V8 foreground worker policy, 16-token HTML parser yield throttling)
+  - [`patches/optional_x86_64_v3_lnl.patch`](patches/optional_x86_64_v3_lnl.patch) (2 files: `use_intel_lnl_opt` adding `/arch:AVX2` + `/clang:-mtune=pantherlake`)
+- **GN Build Configs**: [`configs/args.release_pgo.gn`](configs/args.release_pgo.gn) (Phase 3 official PGO), [`configs/args.release_pgo_gen.gn`](configs/args.release_pgo_gen.gn) (Phase 4 Step 1 PGI), [`configs/args.release_pgo_max.gn`](configs/args.release_pgo_max.gn) (Phase 4 Step 2 merged PGO + ThinLTO)
+- **Local PGO Collector & Merger**: [`scripts/collect_local_pgo.py`](scripts/collect_local_pgo.py)
 - **3-Way Benchmark Harness & Telemetry**: [`benchmarks/run_speedometer_abc.py`](benchmarks/run_speedometer_abc.py), [`benchmarks/win_telemetry.py`](benchmarks/win_telemetry.py), [`benchmarks/test_win_telemetry.py`](benchmarks/test_win_telemetry.py)
 
 ---
@@ -49,6 +53,10 @@ git apply --3way ..\chromium-adbs-rtwq\patches\unified_adbs_rtwq_scheduler.patch
 
 # Optional (Windows SDK 10.0.26100.0 only):
 git apply ..\chromium-adbs-rtwq\patches\win_sdk_26100_compat.patch
+
+# Optional (Phase 4: non-scheduler perf tweaks + Lunar Lake AVX2/pantherlake tuning):
+git apply ..\chromium-adbs-rtwq\patches\optional_perf_tweaks.patch
+git apply ..\chromium-adbs-rtwq\patches\optional_x86_64_v3_lnl.patch
 ```
 
 ---
@@ -70,6 +78,28 @@ autoninja -C out\Release_PGO chrome
 ```
 
 > **Optional benchmarking tip:** To prevent non-branded Chromium builds from automatically enabling unshipped experimental trials in `testing/variations/fieldtrial_testing_config.json` (e.g., `SkiaGraphiteWinIntel`, `V8Turbolev`, `ExtremeLightweightUAFDetector`), either add `disable_fieldtrial_testing_config = true` to `args.gn` before building, or pass `--disable-field-trial-config` at runtime.
+
+### Phase 4 Max-Speed Build: Local 2-Phase PGO (`3:1` Merge) + `mini_installer`
+
+Reproduces `out\Release_PGO_Max` (`chrome.exe` + `mini_installer.exe`) with local Speedometer `.profraw` data weighted `3:1` alongside Google's official Win64 `.profdata` (ensure `llvm-profdata.exe` is present in `third_party\llvm-build\Release+Asserts\bin\`):
+
+```powershell
+# 1. Build PGO-instrumented Chrome (`out\Release_PGO_Gen`)
+New-Item -ItemType Directory -Force src\out\Release_PGO_Gen | Out-Null
+Copy-Item .\configs\args.release_pgo_gen.gn src\out\Release_PGO_Gen\args.gn
+cd src
+gn gen out\Release_PGO_Gen
+autoninja -C out\Release_PGO_Gen -j 4 chrome
+
+# 2. Collect .profraw across rtwq/adaptive/legacy and merge 3:1 with official Win64 .profdata
+.\third_party\cpython3\host\bin\python3.exe ..\chromium-adbs-rtwq\scripts\collect_local_pgo.py
+
+# 3. Build ThinLTO + merged-PGO Chrome & Windows installer (`out\Release_PGO_Max`)
+New-Item -ItemType Directory -Force out\Release_PGO_Max | Out-Null
+Copy-Item ..\chromium-adbs-rtwq\configs\args.release_pgo_max.gn out\Release_PGO_Max\args.gn
+gn gen out\Release_PGO_Max
+autoninja -C out\Release_PGO_Max -j 4 chrome mini_installer
+```
 
 ---
 

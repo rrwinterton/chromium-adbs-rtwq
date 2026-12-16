@@ -7,6 +7,7 @@ is_official_build = true
 # Phase 2: Merged Local (3x) + Official Win64 (1x) PGO + ThinLTO
 chrome_pgo_phase = 2
 pgo_data_path = "//out/Release_PGO_Gen/merged_rtwq_win64.profdata"
+enable_separate_pgo = false
 use_thin_lto = true
 thin_lto_enable_optimizations = true
 disable_fieldtrial_testing_config = true

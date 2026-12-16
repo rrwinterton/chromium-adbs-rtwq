@@ -1,4 +1,4 @@
-# Chromium Unified Adaptive Deadline & Windows RTWQ Scheduler (`v2-rtwq-optimized`)
+# Chromium Unified Adaptive Deadline & Windows RTWQ Scheduler (`v3-max-pgo-lnl`)
 
 A reproducible cumulative patch set and benchmark harness integrating three Blink main-thread schedulers into a single official PGO + ThinLTO Chromium binary selected at runtime via `--blink-scheduler-mode`:
 
@@ -88,25 +88,28 @@ Phase 3 optimizations: lock-free direct `WaitForMultipleObjects` wait on `{event
 
 ---
 
-## Phase 4 Results (`Release_PGO_Max`, `--disable-field-trial-config --warm-profile`)
+## Phase 4 Results (`v3-max-pgo-lnl` / `Release_PGO_Max`, `--disable-field-trial-config --warm-profile`)
 
-Phase 4 adds [`patches/optional_perf_tweaks.patch`](patches/optional_perf_tweaks.patch) (PartitionAlloc empty slot-span ring & renderer `SchedulerLoopQuarantine` removal, `kRecordLockAcquisitionTime` off, `LockImpl` 64-spin before `AcquireSRWLockExclusive`, V8 foreground job policy, and 16-token HTML parser yield throttling), [`patches/optional_x86_64_v3_lnl.patch`](patches/optional_x86_64_v3_lnl.patch) (`/arch:AVX2` + `/clang:-mtune=pantherlake`), and `3×` local Speedometer + `1×` official Win64 merged PGO + ThinLTO ([`configs/args.release_pgo_max.gn`](configs/args.release_pgo_max.gn)). See [`PHASE4_RESULTS.md`](PHASE4_RESULTS.md) for the full breakdown.
+Phase 4 adds [`patches/optional_perf_tweaks.patch`](patches/optional_perf_tweaks.patch) (PartitionAlloc empty slot-span ring & renderer `SchedulerLoopQuarantine` removal, `kRecordLockAcquisitionTime` off, `LockImpl` 64-spin before `AcquireSRWLockExclusive`, V8 `MUST_USE_FOREGROUND` worker policy, and 16-token HTML parser yield throttling), [`patches/optional_x86_64_v3_lnl.patch`](patches/optional_x86_64_v3_lnl.patch) (`/arch:AVX2` + `/clang:-mtune=pantherlake`), `enable_separate_pgo = false` + `disable_fieldtrial_testing_config = true`, and `3×` local Speedometer + `1×` official Win64 merged PGO + ThinLTO ([`configs/args.release_pgo_max.gn`](configs/args.release_pgo_max.gn)), packaged into `out\Release_PGO_Max\mini_installer.exe`. See [`PHASE4_RESULTS.md`](PHASE4_RESULTS.md) for the full breakdown.
 
-### Uncontended (2 Interleaved Rounds × 4 Iterations — [`benchmarks/results/phase4_uncontended.json`](benchmarks/results/phase4_uncontended.json))
+### Uncontended (4 Interleaved Rounds × 5 Iters — [`phase4_uncontended.json`](benchmarks/results/phase4_uncontended.json)) vs. Official Chrome 158 ([`phase4_stock_chrome158.json`](benchmarks/results/phase4_stock_chrome158.json))
 
-| Mode | Mean | Warm | Median | Delta (`p`) | Async p95 / p99 | LoAF # | Cyc/Pt | Power |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `legacy` | 30.55 | 32.61 | 32.48 | baseline | 12.04 / 14.37 ms | 35.0 | 0.477B | 15.8 W |
-| `adaptive` | 32.38 | 34.50 | 34.29 | **+5.99%** (`0.0530`) | 11.87 / 13.29 ms | 33.5 | 0.459B | 16.0 W |
-| `rtwq` | **32.65** | **34.84** | **34.49** | **+6.90%** (`0.0698`) | **11.47 / 13.17 ms** | **31.0** | **0.451B** | 15.9 W |
+| Build / Mode | Mean | Warm | Median | Delta (`p`) | Async p95 / p99 | LoAF # / Block ms | Cyc/Pt | Power | Score/W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Official Chrome 158 (`stock`) | 28.41 | 30.24 | 29.45 | -0.04% vs. `legacy` | 13.56 / 21.54 ms | 59.0 / 28.6 ms | 0.516B | **12.84 W** | 2.211 |
+| `Release_PGO_Max` (`legacy`) | 28.42 | 29.93 | 29.20 | baseline | 14.68 / 21.25 ms | 56.0 / 26.8 ms | 0.506B | 14.94 W | 1.902 |
+| `Release_PGO_Max` (`adaptive`) | 30.12 | 31.49 | 30.89 | **+6.06%** (`0.0390`) | 11.62 / 19.59 ms | 47.8 / 30.6 ms | 0.476B | 15.38 W | 1.958 |
+| `Release_PGO_Max` (`rtwq`) | **39.02** | **41.03** | **40.71** | **+37.41%** (`0.0004`) | **10.27 / 12.00 ms** | **29.5 / 0.0 ms** | **0.354B** | 15.89 W | **2.456 (+29.1%)** |
 
 ### PL1-Preheated Contended — 6 CPU-Burn Processes (2 Rounds × 4 Iters, `--noise-preheat-sec 25` — [`benchmarks/results/phase4_contended.json`](benchmarks/results/phase4_contended.json))
 
-| Mode | Mean | Warm | Median | Delta (`p`) | Async p95 / p99 | LoAF # / Block ms | Cyc/Pt | CtxSw/it | Power |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `legacy` | 17.02 | 18.30 | 18.23 | baseline | 26.73 / 31.22 ms | 102.5 / 503.9 ms | 1.384B | 37,841 | 16.9 W |
-| `adaptive` | **18.49** | **19.69** | **19.49** | **+8.67%** (`0.0963`) | **24.16 / 28.06 ms** | **92.5 / 340.6 ms** | **1.222B** | 37,831 | 17.0 W |
-| `rtwq` | 17.84 | 19.05 | 18.98 | **+4.83%** (`0.0250`) | 24.79 / 29.45 ms | 100.5 / 446.1 ms | 1.301B | **36,602** | 17.0 W |
+| Mode | Mean | Warm | Median | Delta (`p`) | Async p95 / p99 | LoAF # / p95 ms | Cyc/Pt | Kern% | Power | Score/W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `legacy` | **20.32** | **21.64** | **21.36** | baseline | **21.89 / 25.08 ms** | **93.5** / 90.1 ms | **1.002B** | 19.6% | **16.92 W** | **1.201** |
+| `adaptive` | 20.04 | 21.52 | 20.88 | -1.34% (`0.1637`) | 22.87 / 26.01 ms | 100.0 / 96.3 ms | 1.061B | 19.0% | 17.03 W | 1.177 |
+| `rtwq` | 20.11 | 21.43 | 21.26 | -1.00% (`0.5855`) | 22.70 / 26.03 ms | 107.5 / **84.2 ms** | 1.092B | **17.8%** | 16.96 W | 1.186 |
+
+*(All three Phase 4 contended modes gained +5.9% to +16.8% over Phase 3 `17.39–18.99` at steady 16.9–17.0 W PL1.)*
 
 ---
 

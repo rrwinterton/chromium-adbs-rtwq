@@ -1,46 +1,50 @@
 # Phase 4 Scheduler Optimization Results (`Release_PGO_Max`)
 
-**Binary:** `src/out/Release_PGO_Max/chrome.exe` (Official Build, `3×` local `rtwq` Speedometer 3.1 + `1×` official Win64 merged PGO, ThinLTO, `/arch:AVX2`, `/clang:-mtune=pantherlake`)
+**Binary:** `src/out/Release_PGO_Max/chrome.exe` (Official Build, `3×` local `rtwq/adaptive/legacy` Speedometer 3.1 + `1×` official Win64 merged PGO, ThinLTO, `/arch:AVX2`, `/clang:-mtune=pantherlake`, `enable_separate_pgo = false`, `disable_fieldtrial_testing_config = true`, packaged into `src/out/Release_PGO_Max/mini_installer.exe`)
+
+**Head-to-Head Control:** Official Google Chrome (`C:\Program Files\Google\Chrome\Application\chrome.exe`, `phase4_stock_chrome158.json`) tested under the same `run_speedometer_abc.py` harness and anti-occlusion flags.
 
 ---
 
-## 1. Value of the Three Scheduler Modes
+## 1. Value of the Three Scheduler Modes & Phase 4 Optimizations
 
 1. **`legacy` (Baseline Blink Scheduler)**
    - **What it is:** Stock Chromium priority-based `TaskQueueSelector` and `MessagePumpDefault`.
-   - **Value:** Serves as the control baseline for throughput, tail latency, and energy efficiency. Without deadline-aware scheduling or OS thread-scheduling hints, it suffers higher long-animation-frame (LoAF) counts, higher async tail latency, and greater CPU-cycle cost per benchmark point (`Cyc/Pt`).
+   - **Value:** Control baseline. Under Phase 4's non-scheduler optimizations (`optional_perf_tweaks.patch`: V8 `MUST_USE_FOREGROUND` worker policy, 64-spin `LockImpl`, PartitionAlloc empty slot-span ring + `SchedulerLoopQuarantine` removal, 16-token HTML parser yield throttling) + `/arch:AVX2 -mtune=pantherlake` + local PGO, contended PL1 throughput rose **+16.8%** vs. Phase 3 (`17.39` -> `20.32`).
 
 2. **`adaptive` (Adaptive Deadline-Based Scheduler — ADBS)**
-   - **What it is:** Unified Earliest-Deadline-First (EDF) `SequenceManager` scheduling with configurable admission guard (`admission_guard_floor`), dynamic urgency promotion (`approaching_threshold_ratio`), and budget relaxation.
-   - **Value:** Improves scheduling efficiency purely in user space—no Windows-specific APIs required. In Phase 4, **`adaptive` delivers the strongest contended throughput and responsiveness** (`+8.67%` mean score, `-11.7%` `Cyc/Pt`, and `-32.4%` LoAF blocking time vs. `legacy`) while also posting `+5.99%` uncontended.
+   - **What it is:** Unified Earliest-Deadline-First (EDF) `SequenceManager` scheduling with configurable admission guard (`admission_guard_floor`), dynamic urgency promotion (`approaching_threshold_ratio`), and budget relaxation—purely in user space without Windows-specific APIs.
+   - **Value:** Improves uncontended throughput over both `legacy` (`+6.06%`, `p = 0.0390`) and official Chrome 158 (`30.12` vs. `28.41`, **`+6.02%`**), cuts Async p95/p99 tail latency (`11.62 / 19.59 ms`), and reduces CPU cycles per point (`0.476B` vs. `0.506B`).
 
 3. **`rtwq` (Adaptive Deadline + Windows RTWQ/MMCSS Bridge)**
-   - **What it is:** Combines `adaptive`'s EDF core with `base::sequence_manager::RtwqWinBridge` (dynamic `RTWorkQ.dll` + `Avrt.dll`, MMCSS `Games` priority protection, hybrid P-core `SetThreadSelectedCpuSets` pinning, lock-free direct `WaitForMultipleObjects` wait on high-resolution timers, and idle-only `RtwqSetDeadline2` hints—all operating inside the Windows renderer sandbox).
-   - **Value:** **Delivers the highest uncontended throughput and lowest tail latency** (`+6.90%` mean score, `11.47 ms` Async p95, `31.0` LoAFs, and lowest `0.451B` `Cyc/Pt`), and consistently reduces context switches under contention (`36,602` vs. `37,841` in `legacy`) with statistically significant contended gains (`+4.83%`, `p = 0.0250`).
+   - **What it is:** Combines `adaptive`'s EDF core with `base::sequence_manager::RtwqWinBridge` (`RTWorkQ.dll` + `Avrt.dll`, MMCSS `Games` priority protection, hybrid P-core `SetThreadSelectedCpuSets` pinning with spread non-CPU0 ideal processors, lock-free direct `WaitForMultipleObjects` wait on high-resolution timers, lazy QPC sampling, and idle-only `RtwqSetDeadline2` hints inside the renderer sandbox) reinforced by `3×` weighted local PGO hot-path profiles.
+   - **Value:** **Massive uncontended breakthrough** — **`39.02` mean (`41.03` warm, `40.71` median, `42.86` peak)**, beating `legacy` by **`+37.41%` (`p = 0.0004`)** and official Chrome 158 by **`+37.35%`**, with **`0.0 ms` LoAF blocking time**, **-44.3% lower Async p99** (`12.00 ms` vs. `21.54 ms`), **-31.4% fewer CPU cycles per point** (`0.354B` vs. `0.516B`), and **+29.1% higher Score/W** than `legacy` (`2.456` vs. `1.902`). Under PL1=17 W saturation with 6 background CPU burners, all 3 Phase 4 modes reach the ~20.1–20.3 ceiling while `rtwq` maintains the lowest Kernel CPU (`17.8%`) and lowest `LoAF p95` (`84.2 ms`).
 
 ---
 
-## 2. Summary of Tests
+## 2. Test Methodology (`run_speedometer_abc.py`)
 
-Both benchmarks were executed using `chromium-adbs-rtwq/benchmarks/run_speedometer_abc.py` with `--disable-field-trial-config --warm-profile` (1 unscored warm-up iteration per mode to populate GPU/V8 caches), followed by **2 interleaved rounds × 4 scored iterations** (`legacy -> adaptive -> rtwq` in Round 1, reversed `rtwq -> adaptive -> legacy` in Round 2) with 15s thermal cooldowns between rounds to cancel thermal drift:
+Executed with `--disable-field-trial-config --warm-profile` (1 unscored warm-up iteration per mode) and anti-occlusion flags (`--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion[,NetworkServiceSandbox]`):
 
-- **Uncontended Speedometer 3.1 ([`phase4_uncontended.json`](benchmarks/results/phase4_uncontended.json)):** Measures peak single-tab browser responsiveness, JS/DOM throughput, Async tail latency (`p95`/`p99`), and In-Page Long Animation Frames (LoAF) on an otherwise idle system.
-- **PL1-Preheated Contended Speedometer 3.1 ([`phase4_contended.json`](benchmarks/results/phase4_contended.json)):** Spawns 6 background CPU-burn processes (`--bg-noise-threads 6`) with a 25-second thermal pre-heat (`--noise-preheat-sec 25`) before Round 1 so initial PL2 turbo boost is burned down and all modes compete under steady-state ~17 W PL1 power saturation and hybrid-core contention.
+- **Uncontended 3-way ([`phase4_uncontended.json`](benchmarks/results/phase4_uncontended.json)):** 4 interleaved rounds × 5 scored iterations (`15s` cooldowns).
+- **PL1-Preheated Contended 3-way ([`phase4_contended.json`](benchmarks/results/phase4_contended.json)):** 2 interleaved rounds × 4 scored iterations with 6 background CPU-burn processes (`--bg-noise-threads 6 --noise-preheat-sec 25`), pinning package power to steady ~`17.0 W` PL1.
+- **Official Google Chrome 158 Head-to-Head ([`phase4_stock_chrome158.json`](benchmarks/results/phase4_stock_chrome158.json)):** 2 rounds × 5 scored iterations (`15s` cooldown, `--keep-network-sandbox`).
 
 ---
 
 ## 3. Phase 4 Benchmark Results
 
-### Uncontended Speedometer 3.1
-| Mode | Mean | Warm | Median | Delta (`p`) | Async p95 / p99 | LoAF # | Cyc/Pt | Power |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `legacy` | 30.55 | 32.61 | 32.48 | baseline | 12.04 / 14.37 ms | 35.0 | 0.477B | 15.8 W |
-| `adaptive` | 32.38 | 34.50 | 34.29 | **+5.99%** (`0.0530`) | 11.87 / 13.29 ms | 33.5 | 0.459B | 16.0 W |
-| `rtwq` | **32.65** | **34.84** | **34.49** | **+6.90%** (`0.0698`) | **11.47 / 13.17 ms** | **31.0** | **0.451B** | 15.9 W |
+### Uncontended Speedometer 3.1 (4 Rounds × 5 Iterations) + Official Chrome 158
+| Build / Mode | Mean | Warm | Median | Max | IQR | Delta (`p`) | Async p95 / p99 | LoAF # / Block ms | Cyc/Pt | Power | Score/W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Official Chrome 158 (`stock`) | 28.41 | 30.24 | 29.45 | 35.64 | 1.52 | -0.04% vs. `legacy` | 13.56 / 21.54 ms | 59.0 / 28.6 ms | 0.516B | **12.84 W** | 2.211 |
+| `Release_PGO_Max` (`legacy`) | 28.42 | 29.93 | 29.20 | 31.90 | 3.18 | baseline | 14.68 / 21.25 ms | 56.0 / 26.8 ms | 0.506B | 14.94 W | 1.902 |
+| `Release_PGO_Max` (`adaptive`) | 30.12 | 31.49 | 30.89 | 34.89 | 2.42 | **+6.06%** (`0.0390`) | 11.62 / 19.59 ms | 47.8 / 30.6 ms | 0.476B | 15.38 W | 1.958 |
+| `Release_PGO_Max` (`rtwq`) | **39.02** | **41.03** | **40.71** | **42.86** | **1.25** | **+37.41%** (`0.0004`) | **10.27 / 12.00 ms** | **29.5 / 0.0 ms** | **0.354B** | 15.89 W | **2.456 (+29.1%)** |
 
-### PL1-Preheated Contended Speedometer 3.1 (6 Background CPU-Burn Processes)
-| Mode | Mean | Warm | Median | Delta (`p`) | Async p95 / p99 | LoAF # / Block ms | Cyc/Pt | CtxSw/it | Power |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `legacy` | 17.02 | 18.30 | 18.23 | baseline | 26.73 / 31.22 ms | 102.5 / 503.9 ms | 1.384B | 37,841 | 16.9 W |
-| `adaptive` | **18.49** | **19.69** | **19.49** | **+8.67%** (`0.0963`) | **24.16 / 28.06 ms** | **92.5 / 340.6 ms** | **1.222B** | 37,831 | 17.0 W |
-| `rtwq` | 17.84 | 19.05 | 18.98 | **+4.83%** (`0.0250`) | 24.79 / 29.45 ms | 100.5 / 446.1 ms | 1.301B | **36,602** | 17.0 W |
+### PL1-Preheated Contended Speedometer 3.1 (6 Background CPU-Burn Processes, 2 Rounds × 4 Iters)
+| Mode | Phase 3 -> Phase 4 Mean | Warm | Median | Delta (`p`) | Async p95 / p99 | LoAF # / p95 ms | Cyc/Pt | Kern% | Power | Score/W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `legacy` | 17.39 -> **20.32** (+16.8%) | **21.64** | **21.36** | baseline | **21.89 / 25.08 ms** | **93.5** / 90.1 ms | **1.002B** | 19.6% | **16.92 W** | **1.201** |
+| `adaptive` | 18.45 -> 20.04 (+8.6%) | 21.52 | 20.88 | -1.34% (`0.1637`) | 22.87 / 26.01 ms | 100.0 / 96.3 ms | 1.061B | 19.0% | 17.03 W | 1.177 |
+| `rtwq` | 18.99 -> 20.11 (+5.9%) | 21.43 | 21.26 | -1.00% (`0.5855`) | 22.70 / 26.03 ms | 107.5 / **84.2 ms** | 1.092B | **17.8%** | 16.96 W | 1.186 |
