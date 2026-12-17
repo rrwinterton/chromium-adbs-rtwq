@@ -48,3 +48,17 @@ Executed with `--disable-field-trial-config --warm-profile` (1 unscored warm-up 
 | `legacy` | 17.39 -> **20.32** (+16.8%) | **21.64** | **21.36** | baseline | **21.89 / 25.08 ms** | **93.5** / 90.1 ms | **1.002B** | 19.6% | **16.92 W** | **1.201** |
 | `adaptive` | 18.45 -> 20.04 (+8.6%) | 21.52 | 20.88 | -1.34% (`0.1637`) | 22.87 / 26.01 ms | 100.0 / 96.3 ms | 1.061B | 19.0% | 17.03 W | 1.177 |
 | `rtwq` | 18.99 -> 20.11 (+5.9%) | 21.43 | 21.26 | -1.00% (`0.5855`) | 22.70 / 26.03 ms | 107.5 / **84.2 ms** | 1.092B | **17.8%** | 16.96 W | 1.186 |
+
+### Head-to-Head vs. Official Chrome `159.0.8154.108` (4 Rounds × 5 Iterations)
+
+Executed sequentially in the same thermal window on [`phase4_uncontended_vs_chrome159.json`](benchmarks/results/phase4_uncontended_vs_chrome159.json) and [`phase4_stock_chrome159.json`](benchmarks/results/phase4_stock_chrome159.json):
+
+| Build / Mode | Mean | Warm | Median | Peak | IQR | vs. Chrome 159 | vs. `legacy` (`p`) | Async p95 / p99 | LoAF # / Block ms | Cyc/Pt | Power | Score/W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Chrome `159.0.8154.108` | 33.02 | 34.98 | 34.69 | 36.77 | 2.64 | baseline | — | 12.47 / 15.28 ms | 30.8 / 0.0 ms | 0.406B | **11.19 W** | **2.951** |
+| `Release_PGO_Max` (`legacy`) | 33.13 | 35.07 | 34.87 | 36.20 | 1.86 | +0.33% | baseline | 11.68 / 15.57 ms | 38.5 / 9.2 ms | 0.408B | 13.35 W | 2.482 |
+| `Release_PGO_Max` (`adaptive`) | 34.82 | 36.70 | 36.32 | 38.32 | 1.85 | **+5.45%** | **+5.10%** (`0.0005`) | 10.66 / 13.09 ms | 34.8 / 3.8 ms | 0.391B | 14.07 W | 2.475 |
+| `Release_PGO_Max` (`rtwq`) | **38.40** | **40.36** | **40.04** | **42.41** | **1.59** | **+16.29%** | **+15.92%** (`0.0006`) | **10.41 / 12.27 ms** | **21.8 / 0.0 ms** | **0.352B** | 14.18 W | 2.709 |
+
+*(Methodological note: automated harness runs use a fresh temp `--user-data-dir` without Google's live Finch variations seed, 5 iterations per process launch [20% weight on cold iteration 1], and background-launched windows without Windows foreground focus — where `rtwq`'s explicit P-core `CpuSet` pinning and MMCSS `Games` registration sustain `14.18 W` turbo residency while unfocused stock Chrome draws `11.19 W` compared to manual foreground runs reaching ~`39.8`.)*
+

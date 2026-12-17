@@ -111,6 +111,17 @@ Phase 4 adds [`patches/optional_perf_tweaks.patch`](patches/optional_perf_tweaks
 
 *(All three Phase 4 contended modes gained +5.9% to +16.8% over Phase 3 `17.39–18.99` at steady 16.9–17.0 W PL1.)*
 
+### Head-to-Head vs. Official Chrome `159.0.8154.108` (4 Rounds × 5 Iters — [`phase4_uncontended_vs_chrome159.json`](benchmarks/results/phase4_uncontended_vs_chrome159.json), [`phase4_stock_chrome159.json`](benchmarks/results/phase4_stock_chrome159.json))
+
+| Build / Mode | Mean | Warm | Median | Peak | IQR | vs. Chrome 159 | vs. `legacy` (`p`) | Async p95 / p99 | LoAF # / Block ms | Cyc/Pt | Power | Score/W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Chrome `159.0.8154.108` | 33.02 | 34.98 | 34.69 | 36.77 | 2.64 | baseline | — | 12.47 / 15.28 ms | 30.8 / 0.0 ms | 0.406B | **11.19 W** | **2.951** |
+| `Release_PGO_Max` (`legacy`) | 33.13 | 35.07 | 34.87 | 36.20 | 1.86 | +0.33% | baseline | 11.68 / 15.57 ms | 38.5 / 9.2 ms | 0.408B | 13.35 W | 2.482 |
+| `Release_PGO_Max` (`adaptive`) | 34.82 | 36.70 | 36.32 | 38.32 | 1.85 | **+5.45%** | **+5.10%** (`0.0005`) | 10.66 / 13.09 ms | 34.8 / 3.8 ms | 0.391B | 14.07 W | 2.475 |
+| `Release_PGO_Max` (`rtwq`) | **38.40** | **40.36** | **40.04** | **42.41** | **1.59** | **+16.29%** | **+15.92%** (`0.0006`) | **10.41 / 12.27 ms** | **21.8 / 0.0 ms** | **0.352B** | 14.18 W | 2.709 |
+
+*(Note: automated harness runs use a fresh temp `--user-data-dir` without Google's live Finch variations seed, 5 iterations per launch [20% weight on cold iter 1], and unfocused background windows — where `rtwq` maintains P-core `CpuSet` + MMCSS `Games` turbo residency at `14.18 W` while unfocused stock Chrome draws `11.19 W` vs. manual foreground ~`39.8`.)*
+
 ---
 
 ## Repository Layout
